@@ -38,3 +38,9 @@ description: Règles permanentes du projet de briefing personnel (produit, coût
 - Chaque brique ajoutée doit être accompagnée de tests `pytest` isolés (sans accès réseau réel ni appel payant à Gemini par défaut).
 - Suivre les skills `.agent/skills/` lors de l'implémentation SQLite/FastAPI ou Gemini.
 - Ne pas anticiper les étapes futures hors du périmètre demandé dans le prompt courant.
+
+## 7. Workflow Git & Pull Requests (obligatoire)
+- Ne jamais commiter ni pousser directement sur `main`.
+- Toujours créer une branche dédiée depuis `main` avant de modifier des fichiers (ex. `feat/summarizer-sse`, `feat/docker-deploy`, `fix/...`).
+- Une fois le code, `pytest` et `ruff check` au vert, commiter avec un message clair (Conventional Commits), pousser la branche sur `origin`, puis ouvrir une **Pull Request** vers `main` via `gh pr create --fill` (ou avec un résumé structuré des changements et des vérifications).
+- Ne jamais merger soi-même la PR : laisser l’utilisateur la relire et la merger.
