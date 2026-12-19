@@ -1,0 +1,127 @@
+"""Tests for topics CRUD, slug uniqueness, source sharing, and GitHub URL normalization."""
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlmodel import Session, select
+
+from app.models import Briefing, Source, TopicSource
+from app.utils import normalize_source_url
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_url", "expected_type"),
+    [
+        (
+            "https://github.com/fastapi/fastapi",
+            "https://github.com/fastapi/fastapi/releases.atom",
+            "github_release",
+        ),
+        (
+            "https://github.com/tiangolo/sqlmodel/",
+            "https://github.com/tiangolo/sqlmodel/releases.atom",
+            "github_release",
+        ),
+        (
+            "https://github.com/astral-sh/uv.git",
+            "https://github.com/astral-sh/uv/releases.atom",
+            "github_release",
+        ),
+        (
+            "https://github.com/pydantic/pydantic/releases",
+            "https://github.com/pydantic/pydantic/releases.atom",
+            "github_release",
+        ),
+        (
+            "https://example.com/feed.xml",
+            "https://example.com/feed.xml",
+            "rss",
+        ),
+    ],
+)
+def test_normalize_source_url(raw_url: str, expected_url: str, expected_type: str) -> None:
+    assert normalize_source_url(raw_url) == (expected_url, expected_type)
+
+
+def test_topics_crud_and_unique_slugs(client: TestClient) -> None:
+    first = client.post("/api/topics", json={"name": "Tech & IA"})
+    assert first.status_code == 201
+    t1 = first.json()
+    assert t1["slug"] == "tech-ia"
+    assert t1["is_public"] is False
+    assert t1["source_count"] == 0
+
+    second = client.post("/api/topics", json={"name": "Tech & IA", "is_public": True})
+    assert second.status_code == 201
+    t2 = second.json()
+    assert t2["slug"] == "tech-ia-2"
+    assert t2["is_public"] is True
+
+    listing = client.get("/api/topics")
+    assert listing.status_code == 200
+    assert len(listing.json()) == 2
+
+    updated = client.patch(f"/api/topics/{t1['id']}", json={"name": "Veille Python"})
+    assert updated.status_code == 200
+    assert updated.json()["slug"] == "veille-python"
+
+    deleted = client.delete(f"/api/topics/{t2['id']}")
+    assert deleted.status_code == 204
+    assert client.get(f"/api/topics/{t2['id']}").status_code == 404
+
+
+def test_shared_source_reuse_and_safe_cascade(client: TestClient, db_session: Session) -> None:
+    t1 = client.post("/api/topics", json={"name": "Python"}).json()
+    t2 = client.post("/api/topics", json={"name": "Backend"}).json()
+
+    s1 = client.post(
+        f"/api/topics/{t1['id']}/sources",
+        json={"url": "https://github.com/fastapi/fastapi", "title": "FastAPI"},
+    )
+    assert s1.status_code == 201
+    src1 = s1.json()
+    assert src1["url"] == "https://github.com/fastapi/fastapi/releases.atom"
+    assert src1["type"] == "github_release"
+
+    # Duplicate attachment on same topic -> 409 Conflict
+    dup = client.post(
+        f"/api/topics/{t1['id']}/sources",
+        json={"url": "https://github.com/fastapi/fastapi/releases.atom"},
+    )
+    assert dup.status_code == 409
+
+    # Same URL on another topic -> reuses the exact same Source row (shared cache)
+    s2 = client.post(
+        f"/api/topics/{t2['id']}/sources",
+        json={"url": "https://github.com/fastapi/fastapi", "is_private": True},
+    )
+    assert s2.status_code == 201
+    src2 = s2.json()
+    assert src2["id"] == src1["id"]
+    assert src2["is_private"] is True
+
+    # Add a briefing to topic 1 to confirm cascade delete removes it
+    db_session.add(
+        Briefing(
+            topic_id=t1["id"],
+            overview="Synthèse test",
+            cards_json="[]",
+            reading_time_min=1,
+        )
+    )
+    db_session.commit()
+
+    # Delete topic 1 -> cascades its link & briefing, keeps shared source and topic 2's link
+    assert client.delete(f"/api/topics/{t1['id']}").status_code == 204
+    assert db_session.exec(select(Source)).all() != []
+    assert len(db_session.exec(select(Source)).all()) == 1
+    remaining_links = db_session.exec(select(TopicSource)).all()
+    assert len(remaining_links) == 1
+    assert remaining_links[0].topic_id == t2["id"]
+    assert db_session.exec(select(Briefing).where(Briefing.topic_id == t1["id"])).all() == []
+
+
+def test_attach_source_rejects_non_http_urls(client: TestClient) -> None:
+    topic = client.post("/api/topics", json={"name": "Security"}).json()
+    for bad_url in ["ftp://example.com/feed.xml", "file:///etc/passwd", "not-a-url"]:
+        response = client.post(f"/api/topics/{topic['id']}/sources", json={"url": bad_url})
+        assert response.status_code == 422

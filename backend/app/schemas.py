@@ -1,0 +1,172 @@
+"""Pydantic v2 API schemas and structured Gemini BriefingOutput contract."""
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.utils import normalize_source_url
+
+SourceTypeLiteral = Literal["rss", "github_release"]
+
+
+# ---------------------------------------------------------------------------
+# Structured briefing output (used both by API reads and Prompt 3 summarizer)
+# ---------------------------------------------------------------------------
+
+
+class SourceRef(BaseModel):
+    """Reference to an underlying feed item merged into a briefing card."""
+
+    title: str = Field(min_length=1, max_length=300)
+    url: str = Field(min_length=1, max_length=2048)
+    is_paywalled: bool = False
+    type: SourceTypeLiteral = "rss"
+
+
+class BriefingCard(BaseModel):
+    """Single synthesized story card (2-3 crisp bullets + expandable detail)."""
+
+    title: str = Field(min_length=1, max_length=200)
+    bullets: list[str] = Field(min_length=2, max_length=3)
+    deep_dive: str = Field(min_length=1, max_length=2000)
+    sources: list[SourceRef] = Field(min_length=1)
+    has_paywall: bool = False
+
+
+class BriefingOutput(BaseModel):
+    """Strict structured JSON schema enforced on Gemini responses."""
+
+    overview: str = Field(min_length=1, max_length=600)
+    reading_time_min: int = Field(ge=1, le=3)
+    cards: list[BriefingCard] = Field(min_length=1, max_length=5)
+
+
+class BriefingRead(BaseModel):
+    """Persisted briefing edition returned by API cache endpoints."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    topic_id: int
+    overview: str
+    reading_time_min: int = Field(ge=1, le=3)
+    cards: list[BriefingCard]
+    created_at: datetime
+
+
+class BriefingHistoryResponse(BaseModel):
+    """Paginated list of past and current briefings for a topic."""
+
+    total: int
+    limit: int
+    offset: int
+    items: list[BriefingRead]
+
+
+# ---------------------------------------------------------------------------
+# Topics & sources CRUD schemas
+# ---------------------------------------------------------------------------
+
+
+class SourceAttach(BaseModel):
+    """Payload to attach a public RSS/Atom or GitHub repository URL to a topic."""
+
+    url: str = Field(min_length=1, max_length=2048)
+    title: str | None = Field(default=None, max_length=255)
+    is_private: bool = False
+
+    @field_validator("url")
+    @classmethod
+    def validate_http_url(cls, value: str) -> str:
+        # Validate early; router also calls normalize_source_url to get source type.
+        normalized, _ = normalize_source_url(value)
+        return normalized
+
+    @field_validator("title")
+    @classmethod
+    def strip_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class SourceRead(BaseModel):
+    """Source representation attached to a topic."""
+
+    id: int
+    url: str
+    type: SourceTypeLiteral
+    title: str | None = None
+    is_private: bool = False
+    etag: str | None = None
+    last_modified: str | None = None
+    last_fetched_at: datetime | None = None
+
+
+class PublicSourceRead(BaseModel):
+    """Public source metadata exposed on read-only shared topic pages."""
+
+    id: int
+    url: str
+    type: SourceTypeLiteral
+    title: str | None = None
+
+
+class TopicCreate(BaseModel):
+    """Payload to create a new topic."""
+
+    name: str = Field(min_length=1, max_length=120)
+    is_public: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Topic name cannot be blank")
+        return cleaned
+
+
+class TopicUpdate(BaseModel):
+    """Payload to update an existing topic."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    is_public: bool | None = None
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Topic name cannot be blank")
+        return cleaned
+
+
+class TopicRead(BaseModel):
+    """Summary representation of a topic (no unread counters)."""
+
+    id: int
+    name: str
+    slug: str
+    is_public: bool
+    source_count: int = 0
+    created_at: datetime
+
+
+class TopicDetailRead(TopicRead):
+    """Topic detail including attached sources."""
+
+    sources: list[SourceRead] = Field(default_factory=list)
+
+
+class PublicTopicBriefingRead(BaseModel):
+    """Read-only shared topic playlist view (zero API cost)."""
+
+    name: str
+    slug: str
+    sources: list[PublicSourceRead] = Field(default_factory=list)
+    briefing: BriefingRead | None = None

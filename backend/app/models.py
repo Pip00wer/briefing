@@ -1,0 +1,89 @@
+"""SQLModel ORM models for the 4 core tables."""
+
+from datetime import UTC, datetime
+from enum import StrEnum
+
+from sqlalchemy import Column, ForeignKey, Index, Integer, Text
+from sqlmodel import Field, SQLModel
+
+
+def utcnow() -> datetime:
+    """Return the current UTC timestamp."""
+    return datetime.now(UTC)
+
+
+class SourceType(StrEnum):
+    """Supported public source types."""
+
+    RSS = "rss"
+    GITHUB_RELEASE = "github_release"
+
+
+class Topic(SQLModel, table=True):
+    """A user-curated briefing topic (optionally shared as a read-only playlist)."""
+
+    __tablename__ = "topics"
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = Field(max_length=120, nullable=False)
+    slug: str = Field(max_length=140, unique=True, index=True, nullable=False)
+    is_public: bool = Field(default=False, nullable=False)
+    created_at: datetime = Field(default_factory=utcnow, nullable=False)
+
+
+class Source(SQLModel, table=True):
+    """Shared HTTP cache entry for a public RSS/Atom or GitHub release feed."""
+
+    __tablename__ = "sources"
+
+    id: int | None = Field(default=None, primary_key=True)
+    url: str = Field(max_length=2048, unique=True, index=True, nullable=False)
+    type: str = Field(default=SourceType.RSS.value, max_length=32, nullable=False)
+    title: str | None = Field(default=None, max_length=255)
+    etag: str | None = Field(default=None, max_length=512)
+    last_modified: str | None = Field(default=None, max_length=255)
+    last_fetched_at: datetime | None = Field(default=None)
+
+
+class TopicSource(SQLModel, table=True):
+    """Association table linking topics to shared sources."""
+
+    __tablename__ = "topic_sources"
+
+    topic_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("topics.id", ondelete="CASCADE"),
+            primary_key=True,
+            nullable=False,
+        )
+    )
+    source_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("sources.id", ondelete="CASCADE"),
+            primary_key=True,
+            nullable=False,
+        )
+    )
+    is_private: bool = Field(default=False, nullable=False)
+
+
+class Briefing(SQLModel, table=True):
+    """Generated briefing edition stored for SWR display and history."""
+
+    __tablename__ = "briefings"
+    __table_args__ = (Index("ix_briefings_topic_created_at", "topic_id", "created_at"),)
+
+    id: int | None = Field(default=None, primary_key=True)
+    topic_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("topics.id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+    overview: str = Field(sa_column=Column(Text, nullable=False))
+    cards_json: str = Field(sa_column=Column(Text, nullable=False))
+    reading_time_min: int = Field(default=2, ge=1, le=3, nullable=False)
+    created_at: datetime = Field(default_factory=utcnow, nullable=False)
