@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
 from app.models import Briefing, Source, TopicSource
-from app.utils import normalize_source_url
+from app.utils import build_google_news_rss_url, normalize_source_url
 
 
 @pytest.mark.parametrize(
@@ -125,3 +125,79 @@ def test_attach_source_rejects_non_http_urls(client: TestClient) -> None:
     for bad_url in ["ftp://example.com/feed.xml", "file:///etc/passwd", "not-a-url"]:
         response = client.post(f"/api/topics/{topic['id']}/sources", json={"url": bad_url})
         assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("query", "lang", "expected_url"),
+    [
+        (
+            "émulation GTA VI",
+            "fr",
+            "https://news.google.com/rss/search?q=%C3%A9mulation+GTA+VI&hl=fr&gl=FR&ceid=FR:fr",
+        ),
+        (
+            "  émulation GTA VI  ",
+            "en",
+            "https://news.google.com/rss/search?q=%C3%A9mulation+GTA+VI&hl=en-US&gl=US&ceid=US:en",
+        ),
+        (
+            "AI & robotics",
+            "en",
+            "https://news.google.com/rss/search?q=AI+%26+robotics&hl=en-US&gl=US&ceid=US:en",
+        ),
+    ],
+)
+def test_build_google_news_rss_url(query: str, lang: str, expected_url: str) -> None:
+    assert build_google_news_rss_url(query, lang=lang) == expected_url
+
+
+def test_build_google_news_rss_url_validation() -> None:
+    assert build_google_news_rss_url("Python") == (
+        "https://news.google.com/rss/search?q=Python&hl=fr&gl=FR&ceid=FR:fr"
+    )
+    with pytest.raises(ValueError, match="blank"):
+        build_google_news_rss_url("   ")
+    with pytest.raises(ValueError, match="Unsupported language"):
+        build_google_news_rss_url("Python", lang="de")
+
+
+def test_attach_keyword_source_endpoint(client: TestClient) -> None:
+    topic = client.post("/api/topics", json={"name": "Jeux vidéo"}).json()
+
+    created = client.post(
+        f"/api/topics/{topic['id']}/sources/keyword",
+        json={"query": "émulation GTA VI", "lang": "fr"},
+    )
+    assert created.status_code == 201
+    src = created.json()
+    assert src["type"] == "rss"
+    assert src["title"] == "émulation GTA VI"
+    assert (
+        src["url"]
+        == "https://news.google.com/rss/search?q=%C3%A9mulation+GTA+VI&hl=fr&gl=FR&ceid=FR:fr"
+    )
+
+    # Duplicate keyword + lang on same topic -> 409 Conflict
+    dup = client.post(
+        f"/api/topics/{topic['id']}/sources/keyword",
+        json={"query": "émulation GTA VI", "lang": "fr"},
+    )
+    assert dup.status_code == 409
+
+    # English feed with custom label
+    created_en = client.post(
+        f"/api/topics/{topic['id']}/sources/keyword",
+        json={"query": "GTA VI", "lang": "en", "label": "GTA VI (EN)", "is_private": True},
+    )
+    assert created_en.status_code == 201
+    src_en = created_en.json()
+    assert src_en["title"] == "GTA VI (EN)"
+    assert src_en["is_private"] is True
+    assert src_en["url"] == "https://news.google.com/rss/search?q=GTA+VI&hl=en-US&gl=US&ceid=US:en"
+
+    # Blank query -> 422 Unprocessable Entity
+    invalid = client.post(
+        f"/api/topics/{topic['id']}/sources/keyword",
+        json={"query": "   ", "lang": "fr"},
+    )
+    assert invalid.status_code == 422

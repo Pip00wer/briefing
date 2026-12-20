@@ -1,9 +1,11 @@
 import { useState } from 'react'
-import { attachSource, detachSource } from '../lib/api'
+import { attachKeywordSource, attachSource, detachSource } from '../lib/api'
 import { formatShortDate, sanitizeHttpUrl } from '../lib/security'
-import type { SourceRead } from '../types/api'
+import type { KeywordLang, SourceRead } from '../types/api'
 import { ExternalLinkIcon, TrashIcon } from './Icons'
 import { SafeExternalLink } from './SafeExternalLink'
+
+type SourceInputMode = 'url' | 'keyword'
 
 interface SourcesPanelProps {
   topicId: number
@@ -12,16 +14,50 @@ interface SourcesPanelProps {
 }
 
 export function SourcesPanel({ topicId, sources, onSourcesChanged }: SourcesPanelProps) {
+  const [mode, setMode] = useState<SourceInputMode>('url')
   const [url, setUrl] = useState('')
   const [title, setTitle] = useState('')
+  const [keyword, setKeyword] = useState('')
+  const [lang, setLang] = useState<KeywordLang>('fr')
   const [isPrivate, setIsPrivate] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [removingId, setRemovingId] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
 
+  const handleModeChange = (nextMode: SourceInputMode) => {
+    setMode(nextMode)
+    setError(null)
+  }
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setError(null)
+
+    if (mode === 'keyword') {
+      const trimmedKeyword = keyword.trim()
+      if (!trimmedKeyword) {
+        setError('Veuillez saisir un mot-clé ou un sujet à suivre.')
+        return
+      }
+
+      setSubmitting(true)
+      try {
+        await attachKeywordSource(topicId, {
+          query: trimmedKeyword,
+          lang,
+          is_private: isPrivate,
+        })
+        setKeyword('')
+        setIsPrivate(false)
+        await onSourcesChanged()
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Impossible d’ajouter cette source.')
+      } finally {
+        setSubmitting(false)
+      }
+      return
+    }
+
     const validated = sanitizeHttpUrl(url)
     if (!validated) {
       setError('Veuillez saisir une URL valide commençant par http:// ou https://.')
@@ -67,51 +103,152 @@ export function SourcesPanel({ topicId, sources, onSourcesChanged }: SourcesPane
         backgroundColor: 'var(--bg-surface)',
       }}
     >
-      <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
-        <h2 className="font-editorial text-lg font-semibold">Sources du sujet</h2>
-        <span className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-          Flux RSS/Atom ou URL de dépôt GitHub (convertie en releases)
-        </span>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="font-editorial text-lg font-semibold">Sources du sujet</h2>
+          <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
+            {mode === 'keyword'
+              ? 'Suivi d’actualités par mot-clé via Google News RSS'
+              : 'Flux RSS/Atom ou URL de dépôt GitHub (convertie en releases)'}
+          </p>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Mode d’ajout de source"
+          className="inline-flex rounded-lg border p-0.5 text-xs"
+          style={{
+            borderColor: 'var(--border-rule)',
+            backgroundColor: 'var(--bg-paper)',
+          }}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'url'}
+            onClick={() => handleModeChange('url')}
+            className="rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer"
+            style={{
+              backgroundColor: mode === 'url' ? 'var(--accent-soft)' : 'transparent',
+              color: mode === 'url' ? 'var(--accent)' : 'var(--ink-muted)',
+            }}
+          >
+            URL RSS
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'keyword'}
+            onClick={() => handleModeChange('keyword')}
+            className="rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer"
+            style={{
+              backgroundColor: mode === 'keyword' ? 'var(--accent-soft)' : 'transparent',
+              color: mode === 'keyword' ? 'var(--accent)' : 'var(--ink-muted)',
+            }}
+          >
+            Mot-clé
+          </button>
+        </div>
       </div>
 
       <form onSubmit={handleSubmit} className="mb-5 grid gap-3 sm:grid-cols-12">
-        <div className="sm:col-span-6">
-          <label className="mb-1 block text-xs font-medium" style={{ color: 'var(--ink-muted)' }}>
-            URL du flux ou dépôt GitHub
-          </label>
-          <input
-            type="url"
-            required
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            placeholder="https://github.com/fastapi/fastapi ou https://blog.exemple.fr/feed.xml"
-            className="w-full rounded-lg border px-3 py-2 text-sm outline-none focus:ring-1"
-            style={{
-              borderColor: 'var(--border-rule)',
-              backgroundColor: 'var(--bg-paper)',
-              color: 'var(--ink-primary)',
-            }}
-          />
-        </div>
+        {mode === 'url' ? (
+          <>
+            <div className="sm:col-span-6">
+              <label className="mb-1 block text-xs font-medium" style={{ color: 'var(--ink-muted)' }}>
+                URL du flux ou dépôt GitHub
+              </label>
+              <input
+                type="url"
+                required
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                placeholder="https://github.com/fastapi/fastapi ou https://blog.exemple.fr/feed.xml"
+                className="w-full rounded-lg border px-3 py-2 text-sm outline-none focus:ring-1"
+                style={{
+                  borderColor: 'var(--border-rule)',
+                  backgroundColor: 'var(--bg-paper)',
+                  color: 'var(--ink-primary)',
+                }}
+              />
+            </div>
 
-        <div className="sm:col-span-4">
-          <label className="mb-1 block text-xs font-medium" style={{ color: 'var(--ink-muted)' }}>
-            Nom (optionnel)
-          </label>
-          <input
-            type="text"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="Ex. FastAPI Releases"
-            maxLength={255}
-            className="w-full rounded-lg border px-3 py-2 text-sm outline-none focus:ring-1"
-            style={{
-              borderColor: 'var(--border-rule)',
-              backgroundColor: 'var(--bg-paper)',
-              color: 'var(--ink-primary)',
-            }}
-          />
-        </div>
+            <div className="sm:col-span-4">
+              <label className="mb-1 block text-xs font-medium" style={{ color: 'var(--ink-muted)' }}>
+                Nom (optionnel)
+              </label>
+              <input
+                type="text"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="Ex. FastAPI Releases"
+                maxLength={255}
+                className="w-full rounded-lg border px-3 py-2 text-sm outline-none focus:ring-1"
+                style={{
+                  borderColor: 'var(--border-rule)',
+                  backgroundColor: 'var(--bg-paper)',
+                  color: 'var(--ink-primary)',
+                }}
+              />
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="sm:col-span-8">
+              <label className="mb-1 block text-xs font-medium" style={{ color: 'var(--ink-muted)' }}>
+                Mot-clé ou sujet
+              </label>
+              <input
+                type="text"
+                required
+                value={keyword}
+                onChange={(e) => setKeyword(e.target.value)}
+                placeholder="ex. émulation GTA VI"
+                maxLength={200}
+                className="w-full rounded-lg border px-3 py-2 text-sm outline-none focus:ring-1"
+                style={{
+                  borderColor: 'var(--border-rule)',
+                  backgroundColor: 'var(--bg-paper)',
+                  color: 'var(--ink-primary)',
+                }}
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <span className="mb-1 block text-xs font-medium" style={{ color: 'var(--ink-muted)' }}>
+                Langue
+              </span>
+              <div
+                role="group"
+                aria-label="Langue Google News"
+                className="grid grid-cols-2 rounded-lg border p-0.5 text-xs"
+                style={{
+                  borderColor: 'var(--border-rule)',
+                  backgroundColor: 'var(--bg-paper)',
+                }}
+              >
+                {(['fr', 'en'] as const).map((option) => {
+                  const isSelected = lang === option
+                  return (
+                    <button
+                      key={option}
+                      type="button"
+                      aria-pressed={isSelected}
+                      onClick={() => setLang(option)}
+                      className="rounded-md py-1.5 font-medium uppercase transition-colors cursor-pointer"
+                      style={{
+                        backgroundColor: isSelected ? 'var(--accent-soft)' : 'transparent',
+                        color: isSelected ? 'var(--accent)' : 'var(--ink-muted)',
+                      }}
+                    >
+                      {option.toUpperCase()}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          </>
+        )}
 
         <div className="flex items-end sm:col-span-2">
           <button

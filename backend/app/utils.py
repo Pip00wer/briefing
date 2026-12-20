@@ -3,9 +3,15 @@
 import re
 import unicodedata
 from typing import Literal
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import quote_plus, urlparse, urlunparse
 
 SourceType = Literal["rss", "github_release"]
+KeywordLang = Literal["fr", "en"]
+
+_GOOGLE_NEWS_LOCALE_PARAMS: dict[str, str] = {
+    "fr": "hl=fr&gl=FR&ceid=FR:fr",
+    "en": "hl=en-US&gl=US&ceid=US:en",
+}
 
 _GITHUB_HOSTS = {"github.com", "www.github.com"}
 _GITHUB_REPO_RE = re.compile(
@@ -18,6 +24,21 @@ def slugify(value: str) -> str:
     normalized = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
     cleaned = re.sub(r"[^a-z0-9]+", "-", normalized.lower()).strip("-")
     return cleaned or "topic"
+
+
+def build_google_news_rss_url(query: str, lang: str = "fr") -> str:
+    """Build a Google News RSS search URL for a free-text keyword query."""
+    cleaned_query = query.strip()
+    if not cleaned_query:
+        raise ValueError("Keyword query cannot be blank")
+
+    normalized_lang = lang.strip().lower()
+    locale_params = _GOOGLE_NEWS_LOCALE_PARAMS.get(normalized_lang)
+    if locale_params is None:
+        raise ValueError("Unsupported language; expected 'fr' or 'en'")
+
+    encoded_query = quote_plus(cleaned_query)
+    return f"https://news.google.com/rss/search?q={encoded_query}&{locale_params}"
 
 
 def normalize_source_url(raw_url: str) -> tuple[str, SourceType]:

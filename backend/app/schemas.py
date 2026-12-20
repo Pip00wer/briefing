@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.utils import normalize_source_url
+from app.utils import KeywordLang, normalize_source_url
 
 SourceTypeLiteral = Literal["rss", "github_release"]
 
@@ -86,6 +86,31 @@ class SourceAttach(BaseModel):
     @field_validator("title")
     @classmethod
     def strip_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class SourceKeywordAttach(BaseModel):
+    """Payload to attach a Google News RSS feed from a keyword query."""
+
+    query: str = Field(min_length=1, max_length=200)
+    lang: KeywordLang = "fr"
+    label: str | None = Field(default=None, max_length=255)
+    is_private: bool = False
+
+    @field_validator("query")
+    @classmethod
+    def strip_query(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Keyword query cannot be blank")
+        return cleaned
+
+    @field_validator("label")
+    @classmethod
+    def strip_label(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()

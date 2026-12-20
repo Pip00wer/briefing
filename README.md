@@ -18,7 +18,7 @@ Fini la boîte de réception d'articles et les compteurs de non-lus : Briefing f
 
 ## Fonctionnalités
 
-- **BYO-Sources** : branchez vos propres flux RSS/Atom, blogs ou dépôts GitHub.
+- **BYO-Sources** : branchez vos propres flux RSS/Atom, blogs, dépôts GitHub ou sujets par mot-clé (Google News RSS FR/EN).
 - **Bonus GitHub Releases** : toute URL `github.com/{owner}/{repo}` est convertie en `releases.atom` pour résumer les changelogs en langage humain.
 - **Synthèse avant la liste** : 1 à 5 cartes par sujet, chacune avec 2 à 3 puces courtes et un détail extensible.
 - **Paywalls respectés** : aucun contournement serveur. Le titre et le chapô RSS servent de signal (badge 🔒), fusionnés avec les sources ouvertes.
@@ -169,6 +169,7 @@ Toutes les routes métier sont préfixées par `/api`.
 | `PATCH` | `/api/topics/{id}` | Renomme un sujet ou bascule `is_public`. |
 | `DELETE` | `/api/topics/{id}` | Supprime un sujet (sources partagées conservées). |
 | `POST` | `/api/topics/{id}/sources` | Attache une source RSS/Atom ou GitHub. |
+| `POST` | `/api/topics/{id}/sources/keyword` | Crée et attache un flux Google News RSS à partir d'un mot-clé (`fr`/`en`). |
 | `DELETE` | `/api/topics/{id}/sources/{source_id}` | Détache une source du sujet. |
 | `GET` | `/api/topics/{id}/briefing` | Dernière édition en cache (`204` si aucune). |
 | `POST` | `/api/topics/{id}/briefing/refresh` | Collecte + synthèse, flux **SSE**. |
