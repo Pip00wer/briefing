@@ -32,8 +32,19 @@
 	# Alternative sans plugin : limiter au niveau du VPS (Cloudflare, pare-feu
 	# nftables/ufw, ou fail2ban sur les logs Caddy).
 
-	# flush_interval -1 désactive la mise en tampon pour le streaming SSE
-	reverse_proxy backend:8000 {
-		flush_interval -1
+	# Reverse proxy vers le backend FastAPI (/api/* et /health)
+	@backend path /api/* /health
+	handle @backend {
+		# flush_interval -1 désactive la mise en tampon pour le streaming SSE
+		reverse_proxy backend:8000 {
+			flush_interval -1
+		}
+	}
+
+	# Fichiers statiques du frontend React/Vite avec fallback SPA (/p/:slug, etc.)
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
 	}
 }
