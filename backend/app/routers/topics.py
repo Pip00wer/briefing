@@ -8,13 +8,14 @@ from app.database import SessionDep
 from app.models import Source, Topic, TopicSource
 from app.schemas import (
     SourceAttach,
+    SourceKeywordAttach,
     SourceRead,
     TopicCreate,
     TopicDetailRead,
     TopicRead,
     TopicUpdate,
 )
-from app.utils import normalize_source_url, slugify
+from app.utils import build_google_news_rss_url, normalize_source_url, slugify
 
 router = APIRouter(prefix="/topics", tags=["topics"])
 
@@ -164,32 +165,29 @@ def delete_topic(topic_id: int, session: SessionDep) -> Response:
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.post(
-    "/{topic_id}/sources",
-    response_model=SourceRead,
-    status_code=status.HTTP_201_CREATED,
-)
-def attach_source(
+def _attach_source_url(
+    session: Session,
     topic_id: int,
-    payload: SourceAttach,
-    session: SessionDep,
+    raw_url: str,
+    title: str | None,
+    is_private: bool,
 ) -> SourceRead:
-    """Attach an RSS/Atom or GitHub repo URL to a topic, reusing shared source rows."""
+    """Validate, normalize, persist/reuse a shared Source, and link it to a topic."""
     _get_topic_or_404(session, topic_id)
-    normalized_url, source_type = normalize_source_url(payload.url)
+    normalized_url, source_type = normalize_source_url(raw_url)
 
     source = session.exec(select(Source).where(Source.url == normalized_url)).first()
     if source is None:
         source = Source(
             url=normalized_url,
             type=source_type,
-            title=payload.title,
+            title=title,
         )
         session.add(source)
         session.commit()
         session.refresh(source)
-    elif payload.title and not source.title:
-        source.title = payload.title
+    elif title and not source.title:
+        source.title = title
         session.add(source)
         session.commit()
         session.refresh(source)
@@ -204,7 +202,7 @@ def attach_source(
     link = TopicSource(
         topic_id=topic_id,
         source_id=source.id,  # type: ignore[arg-type]
-        is_private=payload.is_private,
+        is_private=is_private,
     )
     session.add(link)
     session.commit()
@@ -218,6 +216,48 @@ def attach_source(
         etag=source.etag,
         last_modified=source.last_modified,
         last_fetched_at=source.last_fetched_at,
+    )
+
+
+@router.post(
+    "/{topic_id}/sources",
+    response_model=SourceRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def attach_source(
+    topic_id: int,
+    payload: SourceAttach,
+    session: SessionDep,
+) -> SourceRead:
+    """Attach an RSS/Atom or GitHub repo URL to a topic, reusing shared source rows."""
+    return _attach_source_url(
+        session=session,
+        topic_id=topic_id,
+        raw_url=payload.url,
+        title=payload.title,
+        is_private=payload.is_private,
+    )
+
+
+@router.post(
+    "/{topic_id}/sources/keyword",
+    response_model=SourceRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def attach_keyword_source(
+    topic_id: int,
+    payload: SourceKeywordAttach,
+    session: SessionDep,
+) -> SourceRead:
+    """Create and attach a Google News RSS feed from a free-text keyword query."""
+    rss_url = build_google_news_rss_url(payload.query, lang=payload.lang)
+    effective_label = payload.label or payload.query
+    return _attach_source_url(
+        session=session,
+        topic_id=topic_id,
+        raw_url=rss_url,
+        title=effective_label,
+        is_private=payload.is_private,
     )
 
 

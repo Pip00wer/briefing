@@ -1,4 +1,5 @@
 export type SourceType = 'rss' | 'github_release'
+export type KeywordLang = 'fr' | 'en'
 
 export interface SourceRef {
   title: string
@@ -82,6 +83,13 @@ export interface TopicUpdatePayload {
 export interface SourceAttachPayload {
   url: string
   title?: string | null
+  is_private?: boolean
+}
+
+export interface SourceKeywordAttachPayload {
+  query: string
+  lang?: KeywordLang
+  label?: string | null
   is_private?: boolean
 }
 

@@ -3,6 +3,7 @@ import type {
   BriefingRead,
   PublicTopicBriefingRead,
   SourceAttachPayload,
+  SourceKeywordAttachPayload,
   SourceRead,
   TopicCreatePayload,
   TopicDetailRead,
@@ -110,6 +111,16 @@ export async function attachSource(
   payload: SourceAttachPayload,
 ): Promise<SourceRead> {
   return requestJson<SourceRead>(`/api/topics/${topicId}/sources`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function attachKeywordSource(
+  topicId: number,
+  payload: SourceKeywordAttachPayload,
+): Promise<SourceRead> {
+  return requestJson<SourceRead>(`/api/topics/${topicId}/sources/keyword`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
