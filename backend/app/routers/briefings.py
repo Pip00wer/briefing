@@ -1,23 +1,50 @@
-"""Read-only SWR cache, history, and public slug routes for briefings."""
+"""SWR cache, history, SSE refresh, and public slug routes for briefings."""
 
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
 from fastapi import APIRouter, HTTPException, Query, Response, status
+from fastapi.responses import StreamingResponse
 from pydantic import TypeAdapter
 from sqlalchemy import func
+from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
 
-from app.database import SessionDep
+from app.database import EngineDep, SessionDep
 from app.models import Briefing, Source, Topic, TopicSource
 from app.schemas import (
     BriefingCard,
     BriefingHistoryResponse,
+    BriefingOutput,
     BriefingRead,
     PublicSourceRead,
     PublicTopicBriefingRead,
 )
+from app.services import fetcher, summarizer
 
 router = APIRouter(tags=["briefings"])
 
 _CARDS_ADAPTER = TypeAdapter(list[BriefingCard])
+
+
+@dataclass(frozen=True)
+class _SourceSnapshot:
+    """Detached copy of a Source row so no DB session stays open during I/O."""
+
+    id: int
+    url: str
+    type: str
+    etag: str | None
+    last_modified: str | None
+
+
+def _format_sse(event: str, data: dict[str, Any]) -> str:
+    """Format a single Server-Sent Event frame."""
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 def _serialize_briefing(row: Briefing) -> BriefingRead:
@@ -42,6 +69,78 @@ def _get_latest_briefing(session: Session, topic_id: int) -> Briefing | None:
     return session.exec(stmt).first()
 
 
+def _extract_known_urls(briefing: BriefingRead | None) -> set[str]:
+    if briefing is None:
+        return set()
+    return {src.url.strip() for card in briefing.cards for src in card.sources}
+
+
+def _apply_source_updates(
+    session: Session,
+    results: list[tuple[_SourceSnapshot, fetcher.FetchResult]],
+    *,
+    include_ok: bool,
+) -> None:
+    """Persist HTTP cache headers on Source rows inside an active short session."""
+    for snap, result in results:
+        if result.status == "error":
+            continue
+        if result.status == "ok" and not include_ok:
+            continue
+        source = session.get(Source, snap.id)
+        if source is None:
+            continue
+        if result.status == "ok":
+            source.etag = result.etag
+            source.last_modified = result.last_modified
+            if result.feed_title and not source.title:
+                source.title = result.feed_title[:255]
+        elif result.status == "not_modified":
+            if result.etag is not None:
+                source.etag = result.etag
+            if result.last_modified is not None:
+                source.last_modified = result.last_modified
+        source.last_fetched_at = result.fetched_at
+        session.add(source)
+
+
+def _persist_source_cache(
+    db_engine: Engine,
+    results: list[tuple[_SourceSnapshot, fetcher.FetchResult]],
+    *,
+    include_ok: bool,
+) -> None:
+    """Open a short write session to update source cache metadata."""
+    with Session(db_engine) as session:
+        _apply_source_updates(session, results, include_ok=include_ok)
+        session.commit()
+
+
+def _persist_briefing_and_sources(
+    db_engine: Engine,
+    topic_id: int,
+    output: BriefingOutput,
+    results: list[tuple[_SourceSnapshot, fetcher.FetchResult]],
+) -> BriefingRead:
+    """Open a short write session to save a new Briefing and update source cache headers."""
+    cards_json = json.dumps(
+        [card.model_dump(mode="json") for card in output.cards],
+        ensure_ascii=False,
+    )
+    with Session(db_engine) as session:
+        row = Briefing(
+            topic_id=topic_id,
+            overview=output.overview,
+            cards_json=cards_json,
+            reading_time_min=output.reading_time_min,
+        )
+        session.add(row)
+        _apply_source_updates(session, results, include_ok=True)
+        session.commit()
+        session.refresh(row)
+        return _serialize_briefing(row)
+
+
 @router.get(
     "/topics/{topic_id}/briefing",
     response_model=BriefingRead,
@@ -59,6 +158,209 @@ def get_current_briefing(
     if latest is None:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
     return _serialize_briefing(latest)
+
+
+@router.post("/topics/{topic_id}/briefing/refresh")
+async def refresh_topic_briefing(
+    topic_id: int,
+    db_engine: EngineDep,
+) -> StreamingResponse:
+    """Fetch sources, synthesize with Gemini if new items exist, and stream SSE events.
+
+    Strictly closes every SQLite session before network (fetcher) and LLM (summarizer) I/O.
+    """
+    with Session(db_engine) as session:
+        topic = session.get(Topic, topic_id)
+        if topic is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Topic not found")
+        topic_name = topic.name
+
+        source_rows = session.exec(
+            select(Source)
+            .join(TopicSource, TopicSource.source_id == Source.id)
+            .where(TopicSource.topic_id == topic_id)
+            .order_by(Source.id)
+        ).all()
+        sources = [
+            _SourceSnapshot(
+                id=src.id,  # type: ignore[arg-type]
+                url=src.url,
+                type=src.type,
+                etag=src.etag,
+                last_modified=src.last_modified,
+            )
+            for src in source_rows
+        ]
+        latest_row = _get_latest_briefing(session, topic_id)
+        latest_briefing = _serialize_briefing(latest_row) if latest_row is not None else None
+        known_urls = _extract_known_urls(latest_briefing)
+
+    latest_payload = latest_briefing.model_dump(mode="json") if latest_briefing else None
+
+    async def event_stream() -> AsyncIterator[str]:
+        yield _format_sse(
+            "status",
+            {
+                "stage": "collecting",
+                "message": "Collecte des sources en cours…",
+                "total_sources": len(sources),
+            },
+        )
+
+        if not sources:
+            yield _format_sse(
+                "status",
+                {
+                    "stage": "skipped",
+                    "message": "Aucune source attachée à ce sujet.",
+                },
+            )
+            yield _format_sse(
+                "done",
+                {"skipped": True, "reason": "no_sources", "briefing": latest_payload},
+            )
+            return
+
+        # Fetch all sources concurrently outside any DB session, streaming each completion.
+        results: list[tuple[_SourceSnapshot, fetcher.FetchResult]] = []
+        semaphore = asyncio.Semaphore(max(1, fetcher.DEFAULT_CONCURRENCY))
+
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(fetcher.DEFAULT_TIMEOUT_SECONDS),
+            follow_redirects=False,
+            headers={"User-Agent": fetcher.USER_AGENT},
+        ) as http_client:
+
+            async def _run_one(
+                snap: _SourceSnapshot,
+            ) -> tuple[_SourceSnapshot, fetcher.FetchResult]:
+                target = fetcher.SourceTarget(
+                    url=snap.url,
+                    etag=snap.etag,
+                    last_modified=snap.last_modified,
+                )
+                async with semaphore:
+                    try:
+                        res = await fetcher.fetch_source(target, client=http_client)
+                    except Exception:
+                        res = fetcher.FetchResult(
+                            source_url=snap.url,
+                            source_type=snap.type,  # type: ignore[arg-type]
+                            status="error",
+                            error="Échec inattendu lors de la collecte de la source.",
+                        )
+                    return snap, res
+
+            tasks = [asyncio.create_task(_run_one(snap)) for snap in sources]
+            for completed in asyncio.as_completed(tasks):
+                snap, res = await completed
+                results.append((snap, res))
+                yield _format_sse(
+                    "source_done",
+                    {
+                        "source_id": snap.id,
+                        "url": snap.url,
+                        "status": res.status,
+                        "items_count": len(res.items),
+                        "error": res.error,
+                    },
+                )
+
+        # Strict incremental guard: never call Gemini if all sources are 304 or no new items.
+        fresh_items = summarizer.collect_new_items(
+            [res for _, res in results],
+            known_urls=known_urls,
+        )
+        if not fresh_items:
+            all_not_modified = all(res.status == "not_modified" for _, res in results)
+            all_errors = all(res.status == "error" for _, res in results)
+            if all_not_modified:
+                reason = "not_modified"
+                message = "Toutes les sources sont inchangées (304) — édition en cache conservée."
+            elif all_errors:
+                reason = "fetch_error"
+                message = "Aucune source n'a pu être collectée — édition en cache conservée."
+            else:
+                reason = "no_new_items"
+                message = "Aucun nouvel élément détecté — édition en cache conservée."
+
+            if not all_errors:
+                _persist_source_cache(db_engine, results, include_ok=True)
+
+            yield _format_sse("status", {"stage": "skipped", "message": message})
+            yield _format_sse(
+                "done",
+                {"skipped": True, "reason": reason, "briefing": latest_payload},
+            )
+            return
+
+        yield _format_sse(
+            "status",
+            {
+                "stage": "summarizing",
+                "message": "Synthèse IA en cours…",
+                "items_count": len(fresh_items),
+            },
+        )
+
+        try:
+            output = await summarizer.summarize_items(topic_name, fresh_items)
+        except summarizer.SummarizerError as exc:
+            _persist_source_cache(db_engine, results, include_ok=False)
+            yield _format_sse("error", {"code": exc.code, "message": str(exc)})
+            return
+        except Exception:
+            _persist_source_cache(db_engine, results, include_ok=False)
+            yield _format_sse(
+                "error",
+                {
+                    "code": "internal_error",
+                    "message": "Erreur inattendue lors de la synthèse du briefing.",
+                },
+            )
+            return
+
+        if output is None:
+            _persist_source_cache(db_engine, results, include_ok=True)
+            yield _format_sse(
+                "status",
+                {
+                    "stage": "skipped",
+                    "message": "Aucun nouvel élément détecté — édition en cache conservée.",
+                },
+            )
+            yield _format_sse(
+                "done",
+                {"skipped": True, "reason": "no_new_items", "briefing": latest_payload},
+            )
+            return
+
+        saved = _persist_briefing_and_sources(db_engine, topic_id, output, results)
+        total_cards = len(saved.cards)
+        for idx, card in enumerate(saved.cards):
+            yield _format_sse(
+                "card",
+                {
+                    "index": idx,
+                    "total": total_cards,
+                    "card": card.model_dump(mode="json"),
+                },
+            )
+
+        yield _format_sse(
+            "done",
+            {"skipped": False, "briefing": saved.model_dump(mode="json")},
+        )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/topics/{topic_id}/briefings", response_model=BriefingHistoryResponse)

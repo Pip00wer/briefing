@@ -61,9 +61,17 @@ def init_db(target_engine: Engine | None = None) -> None:
     SQLModel.metadata.create_all(target_engine or engine)
 
 
-def get_session() -> Generator[Session, None, None]:
+def get_engine() -> Engine:
+    """Return the configured SQLAlchemy/SQLModel engine."""
+    return engine
+
+
+EngineDep = Annotated[Engine, Depends(get_engine)]
+
+
+def get_session(db_engine: EngineDep) -> Generator[Session, None, None]:
     """Yield a short-lived synchronous database session."""
-    with Session(engine) as session:
+    with Session(db_engine) as session:
         yield session
 
 

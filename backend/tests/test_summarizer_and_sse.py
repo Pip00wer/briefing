@@ -1,0 +1,582 @@
+"""Offline unit tests for services/summarizer.py and POST /api/topics/{id}/briefing/refresh."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlmodel import Session, select
+
+from app.models import Briefing, Source
+from app.schemas import BriefingCard, BriefingOutput, SourceRef
+from app.services import fetcher, summarizer
+
+
+def _parse_sse(raw_body: str) -> list[tuple[str, dict[str, Any]]]:
+    """Parse raw text/event-stream body into (event_name, json_payload) pairs."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    for block in raw_body.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = "message"
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[len("event:") :].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[len("data:") :].strip())
+        if data_lines:
+            events.append((event_name, json.loads("\n".join(data_lines))))
+    return events
+
+
+class _FakeAsyncModels:
+    def __init__(self, handler: Callable[..., Any]) -> None:
+        self._handler = handler
+        self.calls: list[dict[str, Any]] = []
+
+    async def generate_content(
+        self,
+        *,
+        model: str,
+        contents: str,
+        config: Any,
+    ) -> Any:
+        self.calls.append({"model": model, "contents": contents, "config": config})
+        result = self._handler(
+            model=model,
+            contents=contents,
+            config=config,
+            call_no=len(self.calls),
+        )
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+class _FakeGenAIClient:
+    def __init__(self, handler: Callable[..., Any]) -> None:
+        self.models = _FakeAsyncModels(handler)
+        self.aio = SimpleNamespace(models=self.models)
+
+
+def _sample_item(
+    url: str = "https://example.com/news/1",
+    *,
+    title: str = "Annonce majeure",
+    content: str = "Contenu détaillé de l'article.",
+    source_type: str = "rss",
+    is_paywall: bool = False,
+) -> fetcher.FetchedItem:
+    return fetcher.FetchedItem(
+        url=url,
+        title=title,
+        content=content,
+        published_at=datetime(2026, 12, 20, 9, 0, tzinfo=UTC),
+        source_type=source_type,  # type: ignore[arg-type]
+        is_paywall=is_paywall,
+        external_id=url,
+    )
+
+
+def _sample_output_json(
+    url: str = "https://example.com/news/1",
+    *,
+    is_paywalled: bool = False,
+    has_paywall: bool = False,
+    source_type: str = "rss",
+    title: str = "Carte synthétisée",
+) -> str:
+    output = BriefingOutput(
+        overview="Résumé exécutif de l'édition.",
+        reading_time_min=2,
+        cards=[
+            BriefingCard(
+                title=title,
+                bullets=["Premier point factuel.", "Deuxième impact concret."],
+                deep_dive="Développement affiché au clic sur le bouton +.",
+                sources=[
+                    SourceRef(
+                        title="Article officiel",
+                        url=url,
+                        is_paywalled=is_paywalled,
+                        type=source_type,  # type: ignore[arg-type]
+                    )
+                ],
+                has_paywall=has_paywall,
+            )
+        ],
+    )
+    return output.model_dump_json()
+
+
+@pytest.fixture(autouse=True)
+def _reset_client_cache() -> None:
+    summarizer.clear_client_cache()
+
+
+def test_summarizer_maps_is_paywall_and_truncates_content() -> None:
+    long_content = "mot " * 600  # > 1200 chars
+    paywalled_item = _sample_item(
+        url="https://press.example.com/paywalled",
+        title="Article abonnés",
+        content=long_content,
+        is_paywall=True,
+    )
+    prompt = summarizer.build_user_prompt("Veille Éco", [paywalled_item])
+    assert '"is_paywalled": true' in prompt
+    # Extracted JSON content length must stay bounded at MAX_ITEM_CHARS
+    json_block = prompt.split("Sources :\n", 1)[1]
+    parsed_sources = json.loads(json_block)
+    assert len(parsed_sources) == 1
+    assert parsed_sources[0]["is_paywalled"] is True
+    assert len(parsed_sources[0]["content"]) <= fetcher.MAX_ITEM_CHARS
+
+    # Even if Gemini mistakenly returns is_paywalled=False, summarizer enforces source flag.
+    fake_client = _FakeGenAIClient(
+        lambda **_kw: SimpleNamespace(
+            text=_sample_output_json(
+                url=paywalled_item.url,
+                is_paywalled=False,
+                has_paywall=False,
+            )
+        )
+    )
+
+    import asyncio
+
+    result = asyncio.run(
+        summarizer.summarize_items(
+            "Veille Éco",
+            [paywalled_item],
+            client=fake_client,
+        )
+    )
+    assert result is not None
+    assert len(fake_client.models.calls) == 1
+    assert result.cards[0].sources[0].is_paywalled is True
+    assert result.cards[0].has_paywall is True
+
+
+def test_summarizer_skips_gemini_when_no_items() -> None:
+    import asyncio
+
+    fake_client = _FakeGenAIClient(
+        lambda **_kw: (_ for _ in ()).throw(AssertionError("Gemini must not be called"))
+    )
+    # Also works even when api_key is empty/missing.
+    result = asyncio.run(
+        summarizer.summarize_items("Vide", [], api_key="", client=None)
+    )
+    assert result is None
+    assert fake_client.models.calls == []
+
+
+def test_summarizer_retries_once_on_invalid_json_and_rejects_hallucinated_urls() -> None:
+    import asyncio
+
+    item = _sample_item(url="https://example.com/real")
+
+    def _flaky_handler(*, call_no: int, **_kw: Any) -> Any:
+        if call_no == 1:
+            # First call hallucinates an unknown URL -> must trigger retry
+            return SimpleNamespace(text=_sample_output_json(url="https://hallucinated.example/404"))
+        return SimpleNamespace(text=_sample_output_json(url=item.url))
+
+    fake_client = _FakeGenAIClient(_flaky_handler)
+    result = asyncio.run(summarizer.summarize_items("Tech", [item], client=fake_client))
+    assert result is not None
+    assert len(fake_client.models.calls) == 2
+    assert result.cards[0].sources[0].url == item.url
+
+    # Two consecutive invalid payloads -> clean SummarizerOutputError
+    broken_client = _FakeGenAIClient(lambda **_kw: SimpleNamespace(text="{not valid json"))
+    with pytest.raises(summarizer.SummarizerOutputError):
+        asyncio.run(summarizer.summarize_items("Tech", [item], client=broken_client))
+    assert len(broken_client.models.calls) == 2
+
+
+def test_summarizer_missing_and_invalid_key_never_leak_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    fake_secret = "AIzaSySecretTestKey1234567890"
+    item = _sample_item()
+
+    # Missing key
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(summarizer.SummarizerConfigError) as missing_exc:
+            asyncio.run(summarizer.summarize_items("Tech", [item]))
+        assert "GEMINI_API_KEY" in str(missing_exc.value)
+        assert fake_secret not in str(missing_exc.value)
+
+        # Invalid key returned by SDK containing the raw secret
+        def _auth_fail(**_kw: Any) -> Any:
+            raise RuntimeError(f"401 UNAUTHENTICATED: API key not valid: {fake_secret}")
+
+        fake_client = _FakeGenAIClient(_auth_fail)
+        with pytest.raises(summarizer.SummarizerAuthError) as auth_exc:
+            asyncio.run(
+                summarizer.summarize_items(
+                    "Tech",
+                    [item],
+                    api_key=fake_secret,
+                    client=fake_client,
+                )
+            )
+        assert fake_secret not in str(auth_exc.value)
+        assert "Traceback" not in str(auth_exc.value)
+
+        # Generic API error containing key -> redacted
+        def _api_fail(**_kw: Any) -> Any:
+            raise RuntimeError(f"Upstream failure for ?key={fake_secret}")
+
+        api_client = _FakeGenAIClient(_api_fail)
+        with pytest.raises(summarizer.SummarizerAPIError) as api_exc:
+            asyncio.run(
+                summarizer.summarize_items(
+                    "Tech",
+                    [item],
+                    api_key=fake_secret,
+                    client=api_client,
+                )
+            )
+        assert fake_secret not in str(api_exc.value)
+        assert "[REDACTED]" in str(api_exc.value)
+    finally:
+        get_settings.cache_clear()
+
+
+def test_sse_refresh_skips_gemini_when_all_sources_304_or_empty(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    topic = client.post("/api/topics", json={"name": "Python"}).json()
+    attached = client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://example.com/feed.xml"},
+    ).json()
+
+    # Seed existing briefing
+    existing = Briefing(
+        topic_id=topic["id"],
+        overview="Ancienne édition",
+        cards_json=json.dumps(
+            [
+                BriefingCard(
+                    title="Ancienne carte",
+                    bullets=["Fait A", "Fait B"],
+                    deep_dive="Détail.",
+                    sources=[
+                        SourceRef(
+                            title="Déjà vu",
+                            url="https://example.com/old-article",
+                            is_paywalled=False,
+                            type="rss",
+                        )
+                    ],
+                    has_paywall=False,
+                ).model_dump(mode="json")
+            ]
+        ),
+        reading_time_min=1,
+    )
+    db_session.add(existing)
+    db_session.commit()
+
+    fetched_at = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+
+    async def _fake_fetch_304(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="not_modified",
+            etag='"etag-304"',
+            last_modified="Sun, 20 Dec 2026 10:00:00 GMT",
+            fetched_at=fetched_at,
+        )
+
+    gemini_called = False
+
+    async def _fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal gemini_called
+        gemini_called = True
+        raise AssertionError("Gemini must not be called on 304 Not Modified")
+
+    monkeypatch.setattr(fetcher, "fetch_source", _fake_fetch_304)
+    monkeypatch.setattr(summarizer, "summarize_items", _fail_if_called)
+
+    response = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+
+    events = _parse_sse(response.text)
+    event_names = [name for name, _ in events]
+    assert event_names == ["status", "source_done", "status", "done"]
+    assert events[-1][1]["skipped"] is True
+    assert events[-1][1]["reason"] == "not_modified"
+    assert events[-1][1]["briefing"]["overview"] == "Ancienne édition"
+    assert gemini_called is False
+
+    # Verify source cache metadata was updated
+    db_session.expire_all()
+    src_row = db_session.get(Source, attached["id"])
+    assert src_row is not None
+    assert src_row.last_fetched_at is not None
+    assert src_row.etag == '"etag-304"'
+
+    # Also test 200 OK containing only already-known URL -> still no Gemini call
+    async def _fake_fetch_known(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="ok",
+            items=[_sample_item(url="https://example.com/old-article")],
+            etag='"etag-same"',
+            fetched_at=fetched_at,
+        )
+
+    monkeypatch.setattr(fetcher, "fetch_source", _fake_fetch_known)
+    response2 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    events2 = _parse_sse(response2.text)
+    assert events2[-1][1]["skipped"] is True
+    assert events2[-1][1]["reason"] == "no_new_items"
+    assert gemini_called is False
+
+
+def test_sse_refresh_streams_cards_persists_briefing_and_updates_cache(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    topic = client.post("/api/topics", json={"name": "Veille Tech"}).json()
+    rss_src = client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://press.example.com/rss.xml"},
+    ).json()
+    gh_src = client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://github.com/fastapi/fastapi"},
+    ).json()
+
+    # Unknown topic -> 404 before opening stream
+    assert client.post("/api/topics/9999/briefing/refresh").status_code == 404
+
+    paywalled_item = _sample_item(
+        url="https://press.example.com/story-locked",
+        title="Enquête réservée aux abonnés",
+        content="Chapô RSS uniquement.",
+        source_type="rss",
+        is_paywall=True,
+    )
+    release_item = _sample_item(
+        url="https://github.com/fastapi/fastapi/releases/tag/0.116.0",
+        title="FastAPI 0.116.0",
+        content="Amélioration des performances et corrections de bugs.",
+        source_type="github_release",
+        is_paywall=False,
+    )
+
+    async def _fake_fetch(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        if "github.com" in target.url:
+            return fetcher.FetchResult(
+                source_url=target.url,
+                source_type="github_release",
+                status="ok",
+                feed_title="FastAPI Releases",
+                etag='"gh-etag-1"',
+                last_modified="Sun, 20 Dec 2026 09:30:00 GMT",
+                items=[release_item],
+            )
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="ok",
+            feed_title="Press Feed",
+            etag='"rss-etag-1"',
+            last_modified="Sun, 20 Dec 2026 09:45:00 GMT",
+            items=[paywalled_item],
+        )
+
+    fake_gemini_response = BriefingOutput(
+        overview="Deux actualités majeures aujourd'hui.",
+        reading_time_min=2,
+        cards=[
+            BriefingCard(
+                title="Enquête abonnés",
+                bullets=["Signal issu du chapô RSS.", "Détails réservés aux abonnés."],
+                deep_dive="Contenu non contourné, lien officiel conservé.",
+                sources=[
+                    SourceRef(
+                        title="Press Feed",
+                        url=paywalled_item.url,
+                        is_paywalled=False,  # Deliberately wrong; reconciler must flip to True
+                        type="rss",
+                    )
+                ],
+                has_paywall=False,
+            ),
+            BriefingCard(
+                title="FastAPI 0.116.0 améliore les performances",
+                bullets=["Gains de rapidité notables.", "Correctifs de stabilité inclus."],
+                deep_dive="Version recommandée pour la production.",
+                sources=[
+                    SourceRef(
+                        title="FastAPI Releases",
+                        url=release_item.url,
+                        is_paywalled=False,
+                        type="github_release",
+                    )
+                ],
+                has_paywall=False,
+            ),
+        ],
+    ).model_dump_json()
+
+    fake_client = _FakeGenAIClient(lambda **_kw: SimpleNamespace(text=fake_gemini_response))
+    monkeypatch.setattr(fetcher, "fetch_source", _fake_fetch)
+    monkeypatch.setattr(summarizer, "_resolve_api_key", lambda _k: "fake-key-for-test")
+    monkeypatch.setattr(summarizer, "_get_client", lambda _k: fake_client)
+
+    response = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert response.status_code == 200
+    events = _parse_sse(response.text)
+    names = [name for name, _ in events]
+
+    assert names[0] == "status"
+    assert names.count("source_done") == 2
+    assert names.count("card") == 2
+    assert names[-1] == "done"
+    assert names.index("status") < names.index("card") < names.index("done")
+
+    card_events = [payload for name, payload in events if name == "card"]
+    assert card_events[0]["card"]["has_paywall"] is True
+    assert card_events[0]["card"]["sources"][0]["is_paywalled"] is True
+    assert card_events[1]["card"]["sources"][0]["type"] == "github_release"
+
+    done_payload = events[-1][1]
+    assert done_payload["skipped"] is False
+    saved_id = done_payload["briefing"]["id"]
+
+    # Confirm persisted briefing is returned by SWR endpoint
+    current = client.get(f"/api/topics/{topic['id']}/briefing")
+    assert current.status_code == 200
+    assert current.json()["id"] == saved_id
+    assert len(current.json()["cards"]) == 2
+
+    # Confirm source cache headers and feed titles were persisted
+    db_session.expire_all()
+    sources_in_db = {
+        row.id: row for row in db_session.exec(select(Source)).all()
+    }
+    assert sources_in_db[rss_src["id"]].etag == '"rss-etag-1"'
+    assert sources_in_db[rss_src["id"]].last_modified == "Sun, 20 Dec 2026 09:45:00 GMT"
+    assert sources_in_db[rss_src["id"]].title == "Press Feed"
+    assert sources_in_db[rss_src["id"]].last_fetched_at is not None
+    assert sources_in_db[gh_src["id"]].etag == '"gh-etag-1"'
+    assert sources_in_db[gh_src["id"]].title == "FastAPI Releases"
+
+
+def test_sse_refresh_error_hides_secret_and_preserves_cache_and_etag(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_key = "AIzaSyTopSecretNeverLeak987654"
+    topic = client.post("/api/topics", json={"name": "Sécurité"}).json()
+    src = client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://sec.example.com/feed.xml"},
+    ).json()
+
+    # Existing valid briefing that must remain untouched on error
+    db_session.add(
+        Briefing(
+            topic_id=topic["id"],
+            overview="Édition valide conservée",
+            cards_json=json.dumps(
+                [
+                    BriefingCard(
+                        title="Carte existante",
+                        bullets=["Point 1", "Point 2"],
+                        deep_dive="Détail.",
+                        sources=[SourceRef(title="S", url="https://sec.example.com/old")],
+                    ).model_dump(mode="json")
+                ]
+            ),
+            reading_time_min=1,
+        )
+    )
+    db_session.commit()
+
+    async def _fake_fetch(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="ok",
+            etag='"new-etag-should-not-persist"',
+            last_modified="Sun, 20 Dec 2026 11:00:00 GMT",
+            items=[_sample_item(url="https://sec.example.com/new")],
+        )
+
+    def _boom(**_kw: Any) -> Any:
+        raise RuntimeError(f"403 PERMISSION_DENIED using key={secret_key}")
+
+    monkeypatch.setattr(fetcher, "fetch_source", _fake_fetch)
+    monkeypatch.setattr(summarizer, "_resolve_api_key", lambda _k: secret_key)
+    monkeypatch.setattr(summarizer, "_get_client", lambda _k: _FakeGenAIClient(_boom))
+
+    response = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert response.status_code == 200
+    assert secret_key not in response.text
+    assert "Traceback" not in response.text
+
+    events = _parse_sse(response.text)
+    assert events[-1][0] == "error"
+    assert events[-1][1]["code"] == "invalid_api_key"
+    assert secret_key not in events[-1][1]["message"]
+
+    # Existing briefing stays current and source etag was NOT advanced
+    assert (
+        client.get(f"/api/topics/{topic['id']}/briefing").json()["overview"]
+        == "Édition valide conservée"
+    )
+    db_session.expire_all()
+    src_row = db_session.get(Source, src["id"])
+    assert src_row is not None
+    assert src_row.etag is None
+
+
+def test_public_slug_never_calls_fetcher_or_summarizer(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    topic = client.post("/api/topics", json={"name": "Playlist Publique", "is_public": True}).json()
+    client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://example.com/public.xml"},
+    )
+
+    async def _forbidden_fetch(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("fetcher must never be called on /api/public/{slug}")
+
+    async def _forbidden_summarize(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("summarizer must never be called on /api/public/{slug}")
+
+    monkeypatch.setattr(fetcher, "fetch_source", _forbidden_fetch)
+    monkeypatch.setattr(summarizer, "summarize_items", _forbidden_summarize)
+
+    response = client.get(f"/api/public/{topic['slug']}")
+    assert response.status_code == 200
+    assert response.json()["slug"] == topic["slug"]
