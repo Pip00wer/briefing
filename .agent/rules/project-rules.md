@@ -44,3 +44,10 @@ description: Règles permanentes du projet de briefing personnel (produit, coût
 - Toujours créer une branche dédiée depuis `main` avant de modifier des fichiers (ex. `feat/summarizer-sse`, `feat/docker-deploy`, `fix/...`).
 - Une fois le code, `pytest` et `ruff check` au vert, commiter avec un message clair (Conventional Commits), pousser la branche sur `origin`, puis ouvrir une **Pull Request** vers `main` via `gh pr create --fill` (ou avec un résumé structuré des changements et des vérifications).
 - Ne jamais merger soi-même la PR : laisser l’utilisateur la relire et la merger.
+
+## 8. Mise à jour obligatoire de la documentation
+Avant d'ouvrir une Pull Request, tout agent doit vérifier et appliquer les points suivants :
+1. Si une route API, un modèle, une variable d'environnement, une commande ou la structure des dossiers change → mettre à jour `README.md` (et `.env.example` si une variable est ajoutée ou modifiée).
+2. Si une étape de la feuille de route est terminée ou modifiée, ou si un choix d'architecture évolue → mettre à jour `PROJECT.md`.
+3. Indiquer dans le compte-rendu de la PR la liste exacte des fichiers de documentation mis à jour (ou mentionner explicitement « Aucune mise à jour de doc nécessaire »).
+4. Ne pas réécrire ni gonfler inutilement la documentation : uniquement les lignes impactées par le diff.
