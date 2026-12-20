@@ -1,0 +1,39 @@
+# Reverse proxy HTTPS automatique (ACME) vers le backend FastAPI.
+# DOMAIN est lu depuis .env (ex. briefing.example.com) ; "localhost" par défaut.
+
+{$DOMAIN:localhost} {
+	encode zstd gzip
+
+	header {
+		# Retire l'en-tête Server pour limiter la divulgation d'informations
+		-Server
+		# En-têtes de sécurité de base
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+
+	# --- Rate limiting pour /api/public/* (pages partagées, lecture seule) ---
+	# Le module Caddy standard n'inclut pas de limiteur de débit.
+	# Option recommandée : reconstruire l'image Caddy avec le plugin
+	# github.com/mholt/caddy-ratelimit (via xcaddy) puis décommenter :
+	#
+	# @public path /api/public/*
+	# rate_limit @public {
+	#     zone public {
+	#         key {remote_host}
+	#         events 30
+	#         window 1m
+	#     }
+	# }
+	#
+	# Alternative sans plugin : limiter au niveau du VPS (Cloudflare, pare-feu
+	# nftables/ufw, ou fail2ban sur les logs Caddy).
+
+	# flush_interval -1 désactive la mise en tampon pour le streaming SSE
+	reverse_proxy backend:8000 {
+		flush_interval -1
+	}
+}
