@@ -1,0 +1,211 @@
+# Briefing Personnel
+
+Une édition de journal éphémère, lisible en 3 minutes, générée à partir de vos propres sources publiques.
+
+Fini la boîte de réception d'articles et les compteurs de non-lus : Briefing fusionne plusieurs sources traitant du même fait en une seule carte synthétique, puis archive l'édition précédente dans un historique.
+
+## Sommaire
+
+- [Fonctionnalités](#fonctionnalités)
+- [Stack technique](#stack-technique)
+- [Architecture](#architecture)
+- [Démarrage rapide (local)](#démarrage-rapide-local)
+- [Déploiement Docker](#déploiement-docker)
+- [Variables d'environnement](#variables-denvironnement)
+- [API](#api)
+- [Tests & qualité](#tests--qualité)
+- [Documentation](#documentation)
+
+## Fonctionnalités
+
+- **BYO-Sources** : branchez vos propres flux RSS/Atom, blogs ou dépôts GitHub.
+- **Bonus GitHub Releases** : toute URL `github.com/{owner}/{repo}` est convertie en `releases.atom` pour résumer les changelogs en langage humain.
+- **Synthèse avant la liste** : 1 à 5 cartes par sujet, chacune avec 2 à 3 puces courtes et un détail extensible.
+- **Paywalls respectés** : aucun contournement serveur. Le titre et le chapô RSS servent de signal (badge 🔒), fusionnés avec les sources ouvertes.
+- **Actualisation à la demande** : remplace l'édition courante et archive l'ancienne.
+- **Partage lecture seule** : un sujet public (`is_public = true` + `slug`) est consultable et clonable, sans jamais déclencher de fetch ni d'appel IA (coût API nul).
+- **Zéro réseau social** : pas de commentaires, likes, DM ni modération.
+
+### Optimisations de coût
+
+- **Stale-While-Revalidate** : l'ouverture affiche instantanément le dernier briefing en base.
+- **Cache HTTP partagé** : une URL n'est téléchargée qu'une fois grâce à `ETag` / `If-Modified-Since`.
+- **Incrémental strict** : aucun appel LLM si la source répond `304 Not Modified` ou sans nouvel item.
+- **Troncature agressive** : ~1 200 caractères par item avant envoi au LLM.
+- **Streaming SSE** : actualisation sur l'onglet actif uniquement, cartes affichées au fur et à mesure.
+
+## Stack technique
+
+| Couche | Technologie |
+| --- | --- |
+| Backend | Python 3.12+, FastAPI, Uvicorn (async) |
+| Base de données | SQLite en mode `WAL` via SQLModel |
+| Collecte | `httpx` (async), `feedparser`, `trafilatura` |
+| IA | SDK officiel `google-genai` (Gemini Flash) + schémas Pydantic stricts |
+| Frontend | React 19 + TypeScript + Vite + Tailwind CSS 4 |
+| Déploiement | Docker Compose + Caddy (HTTPS automatique) |
+| Qualité | `pytest`, `ruff`, `vitest`, `eslint` |
+
+## Architecture
+
+```text
+briefing/
+├── backend/
+│   ├── app/
+│   │   ├── main.py            # Entrée FastAPI, lifespan, CORS, /health
+│   │   ├── config.py          # Configuration typée (pydantic-settings)
+│   │   ├── database.py        # Engine SQLite WAL + sessions
+│   │   ├── models.py          # 4 tables ORM
+│   │   ├── schemas.py         # Schémas API + BriefingOutput
+│   │   ├── utils.py           # Slugs et normalisation d'URL
+│   │   ├── services/
+│   │   │   ├── fetcher.py     # Fetch SSRF-safe, ETag, parsing, paywall
+│   │   │   └── summarizer.py  # Gemini + sortie structurée
+│   │   └── routers/
+│   │       ├── topics.py      # CRUD sujets + sources
+│   │       └── briefings.py   # Cache SWR, historique, refresh SSE, public
+│   ├── tests/                 # Tests pytest hors-ligne
+│   ├── Dockerfile
+│   └── pyproject.toml
+├── frontend/
+│   ├── src/
+│   │   ├── components/        # Cartes, historique, sources, page publique
+│   │   ├── lib/               # Client API, SSE, garde-fous sécurité
+│   │   └── types/             # Types TypeScript de l'API
+│   ├── package.json
+│   └── vite.config.ts         # Proxy /api et /health vers le backend
+├── docker-compose.yml         # backend + Caddy
+├── Caddyfile                  # Reverse proxy HTTPS
+├── .env.example               # Variables pour Docker
+└── PROJECT.md                 # Vision produit détaillée
+```
+
+### Modèle de données
+
+| Table | Rôle |
+| --- | --- |
+| `topics` | Sujet de veille (`slug` unique, `is_public`). |
+| `sources` | Cache HTTP partagé entre sujets (`url` unique, `etag`, `last_modified`). |
+| `topic_sources` | Liaison N-N sujet ↔ source (`is_private`). |
+| `briefings` | Éditions stockées (la plus récente = édition courante). |
+
+## Démarrage rapide (local)
+
+Prérequis : Python ≥ 3.12 et, de préférence, [`uv`](https://docs.astral.sh/uv/).
+
+```bash
+cd backend
+cp .env.example .env          # renseigner GEMINI_API_KEY pour la synthèse
+
+uv venv && source .venv/bin/activate
+uv pip install -e ".[dev]"
+
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+- Santé : `curl -s http://127.0.0.1:8000/health`
+- Documentation OpenAPI : <http://127.0.0.1:8000/docs>
+
+Sans `uv` :
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+### Frontend
+
+Dans un second terminal :
+
+```bash
+cd frontend
+cp .env.example .env    # VITE_API_URL vide : le proxy Vite cible 127.0.0.1:8000
+npm install
+npm run dev             # http://localhost:5173
+```
+
+## Déploiement Docker
+
+```bash
+cp .env.example .env          # DOMAIN, CORS_ORIGINS, GEMINI_API_KEY, etc.
+
+docker compose config         # valider la configuration
+docker compose up -d --build  # backend + Caddy (HTTPS auto)
+docker compose logs --tail=50 backend caddy
+curl -fsS "https://${DOMAIN}/health"
+```
+
+Caddy obtient automatiquement un certificat ACME : le domaine doit pointer vers le VPS et les ports `80`/`443` doivent être ouverts. La base SQLite vit dans le volume persistant `briefing_data` (`/app/data`).
+
+## Variables d'environnement
+
+### Docker (racine `.env`)
+
+| Variable | Description | Défaut |
+| --- | --- | --- |
+| `DOMAIN` | Domaine public utilisé par Caddy (`localhost` en local) | `localhost` |
+| `APP_ENV` | `development` \| `production` | `production` |
+| `DATABASE_URL` | URL SQLite (dans le volume Docker) | `sqlite:///./data/briefing.db` |
+| `CORS_ORIGINS` | Origines autorisées, séparées par des virgules | — |
+| `GEMINI_API_KEY` | Clé API Gemini (requise pour la synthèse) | — |
+| `GEMINI_MODEL` | Modèle Gemini | `gemini-2.5-flash` |
+
+### Backend local (`backend/.env`)
+
+Mêmes clés principales (`APP_ENV`, `DATABASE_URL`, `CORS_ORIGINS`, `GEMINI_API_KEY`, `GEMINI_MODEL`) avec des valeurs adaptées au développement.
+
+> Ne jamais committer `.env` ni le fichier `.db` : ils sont déjà ignorés par Git.
+
+## API
+
+Toutes les routes métier sont préfixées par `/api`.
+
+| Méthode | Route | Description |
+| --- | --- | --- |
+| `GET` | `/health` | État du service et réglages SQLite (`WAL`, `foreign_keys`). |
+| `GET` | `/api/topics` | Liste des sujets avec leur nombre de sources. |
+| `POST` | `/api/topics` | Crée un sujet (slug unique généré). |
+| `GET` | `/api/topics/{id}` | Détail d'un sujet et ses sources. |
+| `PATCH` | `/api/topics/{id}` | Renomme un sujet ou bascule `is_public`. |
+| `DELETE` | `/api/topics/{id}` | Supprime un sujet (sources partagées conservées). |
+| `POST` | `/api/topics/{id}/sources` | Attache une source RSS/Atom ou GitHub. |
+| `DELETE` | `/api/topics/{id}/sources/{source_id}` | Détache une source du sujet. |
+| `GET` | `/api/topics/{id}/briefing` | Dernière édition en cache (`204` si aucune). |
+| `POST` | `/api/topics/{id}/briefing/refresh` | Collecte + synthèse, flux **SSE**. |
+| `GET` | `/api/topics/{id}/briefings` | Historique paginé (`limit`, `offset`). |
+| `GET` | `/api/public/{slug}` | Sujet public en lecture seule (coût nul). |
+
+### Événements SSE de `refresh`
+
+`status` → `source_done` (par source) → `card` (par carte) → `done`, ou `error`. Si tout est inchangé, `done` revient avec `skipped: true` et l'édition en cache.
+
+## Tests & qualité
+
+```bash
+# Backend
+cd backend
+pytest -v
+ruff check app tests
+
+# Frontend
+cd frontend
+npm run lint
+npm test
+npm run build
+```
+
+Les tests sont isolés (mocks HTTP, aucun appel réseau réel ni appel Gemini payant par défaut). Un utilitaire CLI permet de tester le fetcher à la demande :
+
+```bash
+python -m app.services.fetcher --dry-run "https://github.com/fastapi/fastapi"
+```
+
+## Documentation
+
+- [`PROJECT.md`](PROJECT.md) — vision produit, périmètre, modèle de données et feuille de route.
+- [`.agent/rules/project-rules.md`](.agent/rules/project-rules.md) — règles de code, coûts API, paywalls et workflow Git.
+- [`.agent/workflows/`](.agent/workflows/) — procédures de développement, de release Docker et de test du fetcher.
+
+## État du projet
+
+Backend (sujets, sources, cache SWR, historique, synthèse IA, streaming SSE, routes publiques), frontend minimaliste et déploiement Docker/Caddy sont en place. La découverte assistée de sources reste à venir — voir la feuille de route de [`PROJECT.md`](PROJECT.md).
