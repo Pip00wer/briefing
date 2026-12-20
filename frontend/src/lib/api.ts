@@ -1,0 +1,147 @@
+import type {
+  BriefingHistoryResponse,
+  BriefingRead,
+  PublicTopicBriefingRead,
+  SourceAttachPayload,
+  SourceRead,
+  TopicCreatePayload,
+  TopicDetailRead,
+  TopicRead,
+  TopicUpdatePayload,
+} from '../types/api'
+
+export function getApiBaseUrl(): string {
+  const raw = import.meta.env.VITE_API_URL
+  if (!raw || typeof raw !== 'string') {
+    return ''
+  }
+  return raw.trim().replace(/\/+$/, '')
+}
+
+export function buildApiUrl(path: string): string {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`
+  return `${getApiBaseUrl()}${normalizedPath}`
+}
+
+export class ApiError extends Error {
+  status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+async function parseErrorMessage(response: Response): Promise<string> {
+  try {
+    const body = (await response.json()) as { detail?: unknown }
+    if (typeof body.detail === 'string' && body.detail.trim()) {
+      return body.detail
+    }
+    if (Array.isArray(body.detail) && body.detail.length > 0) {
+      const first = body.detail[0] as { msg?: unknown }
+      if (typeof first?.msg === 'string') {
+        return first.msg
+      }
+    }
+  } catch {
+    // Ignore non-JSON error responses
+  }
+  return `Erreur HTTP ${response.status}`
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(buildApiUrl(path), {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...init?.headers,
+    },
+  })
+
+  if (!response.ok) {
+    throw new ApiError(response.status, await parseErrorMessage(response))
+  }
+
+  return (await response.json()) as T
+}
+
+async function requestVoid(path: string, init?: RequestInit): Promise<void> {
+  const response = await fetch(buildApiUrl(path), init)
+  if (!response.ok) {
+    throw new ApiError(response.status, await parseErrorMessage(response))
+  }
+}
+
+export async function listTopics(): Promise<TopicRead[]> {
+  return requestJson<TopicRead[]>('/api/topics')
+}
+
+export async function createTopic(payload: TopicCreatePayload): Promise<TopicRead> {
+  return requestJson<TopicRead>('/api/topics', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function getTopic(topicId: number): Promise<TopicDetailRead> {
+  return requestJson<TopicDetailRead>(`/api/topics/${topicId}`)
+}
+
+export async function updateTopic(
+  topicId: number,
+  payload: TopicUpdatePayload,
+): Promise<TopicRead> {
+  return requestJson<TopicRead>(`/api/topics/${topicId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function deleteTopic(topicId: number): Promise<void> {
+  return requestVoid(`/api/topics/${topicId}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function attachSource(
+  topicId: number,
+  payload: SourceAttachPayload,
+): Promise<SourceRead> {
+  return requestJson<SourceRead>(`/api/topics/${topicId}/sources`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function detachSource(topicId: number, sourceId: number): Promise<void> {
+  return requestVoid(`/api/topics/${topicId}/sources/${sourceId}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function getCurrentBriefing(topicId: number): Promise<BriefingRead | null> {
+  const response = await fetch(buildApiUrl(`/api/topics/${topicId}/briefing`))
+  if (response.status === 204) {
+    return null
+  }
+  if (!response.ok) {
+    throw new ApiError(response.status, await parseErrorMessage(response))
+  }
+  return (await response.json()) as BriefingRead
+}
+
+export async function listBriefingHistory(
+  topicId: number,
+  limit = 10,
+  offset = 0,
+): Promise<BriefingHistoryResponse> {
+  return requestJson<BriefingHistoryResponse>(
+    `/api/topics/${topicId}/briefings?limit=${limit}&offset=${offset}`,
+  )
+}
+
+export async function getPublicTopicBriefing(slug: string): Promise<PublicTopicBriefingRead> {
+  return requestJson<PublicTopicBriefingRead>(`/api/public/${encodeURIComponent(slug)}`)
+}
