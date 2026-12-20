@@ -1,0 +1,135 @@
+import { useEffect, useState } from 'react'
+import { MoonIcon, SunIcon } from './components/Icons'
+import { PublicBriefingPage } from './components/PublicBriefingPage'
+import { TopicWorkspace } from './components/TopicWorkspace'
+
+type Theme = 'light' | 'dark'
+
+const THEME_STORAGE_KEY = 'briefing-theme'
+
+function getInitialTheme(): Theme {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY)
+    if (saved === 'light' || saved === 'dark') {
+      return saved
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  if (typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+    return 'dark'
+  }
+  return 'light'
+}
+
+function parsePublicSlug(pathname: string): string | null {
+  const match = pathname.match(/^\/p\/([^/]+)\/?$/)
+  if (!match) return null
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    return match[1]
+  }
+}
+
+export default function App() {
+  const [pathname, setPathname] = useState(() => window.location.pathname)
+  const [theme, setTheme] = useState<Theme>(getInitialTheme)
+
+  useEffect(() => {
+    const root = document.documentElement
+    if (theme === 'dark') {
+      root.classList.add('dark')
+    } else {
+      root.classList.remove('dark')
+    }
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme)
+    } catch {
+      // Ignore storage access errors
+    }
+  }, [theme])
+
+  useEffect(() => {
+    const onPopState = () => {
+      setPathname(window.location.pathname)
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  const navigateTo = (targetPath: string) => {
+    if (targetPath === pathname) return
+    window.history.pushState(null, '', targetPath)
+    setPathname(targetPath)
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  const publicSlug = parsePublicSlug(pathname)
+
+  return (
+    <div className="min-h-screen px-4 py-6 sm:px-6 sm:py-10">
+      <div className="mx-auto max-w-3xl">
+        {/* Editorial Masthead */}
+        <header
+          className="mb-7 flex items-center justify-between gap-4 border-b-2 pb-4"
+          style={{ borderColor: 'var(--ink-primary)' }}
+        >
+          <button
+            type="button"
+            onClick={() => navigateTo('/')}
+            className="text-left cursor-pointer"
+          >
+            <span className="font-editorial block text-2xl font-bold tracking-tight sm:text-3xl">
+              Briefing Personnel
+            </span>
+            <span
+              className="block text-xs tracking-wide uppercase"
+              style={{ color: 'var(--ink-muted)' }}
+            >
+              Édition éphémère · Lecture en 3 minutes
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+            aria-label={theme === 'light' ? 'Activer le mode sombre' : 'Activer le mode clair'}
+            title={theme === 'light' ? 'Mode sombre' : 'Mode clair'}
+            className="inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
+            style={{
+              borderColor: 'var(--border-rule)',
+              backgroundColor: 'var(--bg-surface)',
+              color: 'var(--ink-secondary)',
+            }}
+          >
+            {theme === 'light' ? (
+              <>
+                <MoonIcon className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Nuit</span>
+              </>
+            ) : (
+              <>
+                <SunIcon className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Papier</span>
+              </>
+            )}
+          </button>
+        </header>
+
+        <main>
+          {publicSlug ? (
+            <PublicBriefingPage
+              slug={publicSlug}
+              onNavigateHome={() => navigateTo('/')}
+            />
+          ) : (
+            <TopicWorkspace
+              onOpenPublicSlug={(slug) => navigateTo(`/p/${encodeURIComponent(slug)}`)}
+            />
+          )}
+        </main>
+      </div>
+    </div>
+  )
+}

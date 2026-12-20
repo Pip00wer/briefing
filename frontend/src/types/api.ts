@@ -1,0 +1,120 @@
+export type SourceType = 'rss' | 'github_release'
+
+export interface SourceRef {
+  title: string
+  url: string
+  is_paywalled: boolean
+  type: SourceType
+}
+
+export interface BriefingCard {
+  title: string
+  bullets: string[]
+  deep_dive: string
+  sources: SourceRef[]
+  has_paywall: boolean
+}
+
+export interface BriefingRead {
+  id: number
+  topic_id: number
+  overview: string
+  reading_time_min: number
+  cards: BriefingCard[]
+  created_at: string
+}
+
+export interface BriefingHistoryResponse {
+  total: number
+  limit: number
+  offset: number
+  items: BriefingRead[]
+}
+
+export interface SourceRead {
+  id: number
+  url: string
+  type: SourceType
+  title: string | null
+  is_private: boolean
+  etag: string | null
+  last_modified: string | null
+  last_fetched_at: string | null
+}
+
+export interface PublicSourceRead {
+  id: number
+  url: string
+  type: SourceType
+  title: string | null
+}
+
+export interface TopicRead {
+  id: number
+  name: string
+  slug: string
+  is_public: boolean
+  source_count: number
+  created_at: string
+}
+
+export interface TopicDetailRead extends TopicRead {
+  sources: SourceRead[]
+}
+
+export interface PublicTopicBriefingRead {
+  name: string
+  slug: string
+  sources: PublicSourceRead[]
+  briefing: BriefingRead | null
+}
+
+export interface TopicCreatePayload {
+  name: string
+  is_public?: boolean
+}
+
+export interface TopicUpdatePayload {
+  name?: string
+  is_public?: boolean
+}
+
+export interface SourceAttachPayload {
+  url: string
+  title?: string | null
+  is_private?: boolean
+}
+
+export type RefreshStage = 'collecting' | 'summarizing' | 'skipped'
+
+export interface SseStatusEvent {
+  stage: RefreshStage
+  message: string
+  total_sources?: number
+  items_count?: number
+}
+
+export interface SseSourceDoneEvent {
+  source_id: number
+  url: string
+  status: 'ok' | 'not_modified' | 'error'
+  items_count: number
+  error: string | null
+}
+
+export interface SseCardEvent {
+  index: number
+  total: number
+  card: BriefingCard
+}
+
+export interface SseDoneEvent {
+  skipped: boolean
+  reason?: string
+  briefing: BriefingRead | null
+}
+
+export interface SseErrorEvent {
+  code: string
+  message: string
+}

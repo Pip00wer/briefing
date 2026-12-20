@@ -1,0 +1,14 @@
+# Dependencies & build
+node_modules/
+dist/
+dist-ssr/
+
+# Local environment
+.env
+.env.local
+.env.*.local
+
+# Logs & cache
+*.log
+.eslintcache
+.vite/

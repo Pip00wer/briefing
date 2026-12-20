@@ -1,0 +1,51 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --bg-paper: #faf8f4;
+    --bg-surface: #ffffff;
+    --bg-subtle: #f3efe6;
+    --border-rule: #e4ddd0;
+    --ink-primary: #1c1a17;
+    --ink-secondary: #4a453e;
+    --ink-muted: #70695e;
+    --accent: #943925;
+    --accent-soft: #f6e9e6;
+    --font-editorial: "Iowan Old Style", "Charter", "Palatino Linotype", Georgia, Cambria, serif;
+    --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+
+  .dark {
+    --bg-paper: #141311;
+    --bg-surface: #1c1a17;
+    --bg-subtle: #24211d;
+    --border-rule: #322e27;
+    --ink-primary: #ede8df;
+    --ink-secondary: #ccc4b8;
+    --ink-muted: #9b9386;
+    --accent: #df856f;
+    --accent-soft: #2e201d;
+  }
+
+  html {
+    background-color: var(--bg-paper);
+    color: var(--ink-primary);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--bg-paper);
+    color: var(--ink-primary);
+    transition: background-color 150ms ease, color 150ms ease;
+  }
+}
+
+.font-editorial {
+  font-family: var(--font-editorial);
+}
