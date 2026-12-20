@@ -1,0 +1,333 @@
+"""Gemini structured briefing summarizer using the official google-genai SDK."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
+from typing import Any
+
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
+from pydantic import ValidationError
+
+from app.config import get_settings
+from app.schemas import BriefingCard, BriefingOutput, SourceRef
+from app.services.fetcher import MAX_ITEM_CHARS, FetchedItem, FetchResult, truncate_text
+
+MAX_OUTPUT_RETRIES = 1
+
+_API_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
+_KEY_PARAM_PATTERN = re.compile(r"(key=)[^&\s\"']+", re.IGNORECASE)
+
+SYSTEM_INSTRUCTION = """\
+Tu es rédacteur en chef d'un journal personnel éphémère lisible en 3 minutes.
+Ta mission est de synthétiser des extraits de sources publiques en français clair, \
+concis et factuel, même si les sources originales sont en anglais.
+
+Règles éditoriales strictes :
+1. Fusion multi-sources : regroupe tous les extraits traitant du même fait dans une \
+seule carte au lieu de lister un article par carte (1 à 5 cartes maximum).
+2. Structure de chaque carte :
+   - `title` : titre factuel et concis (style presse).
+   - `bullets` : 2 à 3 puces courtes et informatives pour une lecture rapide.
+   - `deep_dive` : développement concis affiché uniquement au clic sur « + ».
+   - `sources` : liste des sources effectivement utilisées avec leur `url` officielle \
+exacte, leur `title`, leur `type` et leur booléen `is_paywalled`.
+   - `has_paywall` : `true` si au moins une source de la carte a `is_paywalled: true`.
+3. Fidélité factuelle absolue : ne jamais inventer de lien, de chiffre ni de fait \
+absent des extraits fournis. Conserve toujours les URLs officielles telles quelles.
+4. Changelogs GitHub (`type: "github_release"`) : traduis les notes techniques en \
+résumés humains centrés sur l'impact concret (nouveautés, correctifs majeurs, \
+breaking changes).
+5. Respect des paywalls (`is_paywalled: true`, badge 🔒) : traite le titre et le \
+chapô RSS comme un simple signal à croiser avec les sources ouvertes du même sujet. \
+Ne jamais inventer ni extrapoler le contenu derrière le paywall.
+6. Estimation : renseigne `overview` (1 à 2 phrases) et `reading_time_min` (1 à 3).
+"""
+
+
+# ---------------------------------------------------------------------------
+# Domain exceptions (never expose API keys or tracebacks)
+# ---------------------------------------------------------------------------
+
+
+class SummarizerError(Exception):
+    """Base domain error raised by the summarizer service."""
+
+    code: str = "summarizer_error"
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
+
+
+class SummarizerConfigError(SummarizerError):
+    """Raised when GEMINI_API_KEY is missing or empty."""
+
+    code = "missing_api_key"
+
+
+class SummarizerAuthError(SummarizerError):
+    """Raised when Gemini rejects the configured API key."""
+
+    code = "invalid_api_key"
+
+
+class SummarizerOutputError(SummarizerError):
+    """Raised when Gemini output cannot be validated against BriefingOutput."""
+
+    code = "invalid_output"
+
+
+class SummarizerAPIError(SummarizerError):
+    """Raised for upstream Gemini API failures."""
+
+    code = "api_error"
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _sanitize_error_message(raw_message: str, api_key: str | None) -> str:
+    """Strip any API key fragments or query secrets from error messages."""
+    cleaned = raw_message
+    if api_key:
+        cleaned = cleaned.replace(api_key, "[REDACTED]")
+    cleaned = _API_KEY_PATTERN.sub("[REDACTED]", cleaned)
+    cleaned = _KEY_PARAM_PATTERN.sub(r"\1[REDACTED]", cleaned)
+    return cleaned.strip()
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    """Detect invalid/unauthorized Gemini API key errors without leaking details."""
+    status_code = getattr(exc, "code", None)
+    if status_code in {401, 403}:
+        return True
+    msg = str(exc).upper()
+    return any(
+        token in msg
+        for token in (
+            "API_KEY_INVALID",
+            "INVALID API KEY",
+            "API KEY NOT VALID",
+            "API KEY EXPIRED",
+            "PERMISSION_DENIED",
+            "UNAUTHENTICATED",
+        )
+    )
+
+
+def _resolve_api_key(api_key: str | None) -> str:
+    settings = get_settings()
+    raw = settings.gemini_api_key if api_key is None else api_key
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        raise SummarizerConfigError(
+            "La clé GEMINI_API_KEY n'est pas configurée sur le serveur."
+        )
+    return cleaned
+
+
+_client_cache: dict[tuple[str, int], genai.Client] = {}
+
+
+def _get_client(api_key: str) -> genai.Client:
+    """Reuse a google-genai client instance per API key and constructor identity."""
+    cache_key = (api_key, id(genai.Client))
+    cached = _client_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    client = genai.Client(api_key=api_key)
+    _client_cache[cache_key] = client
+    return client
+
+
+def clear_client_cache() -> None:
+    """Clear cached google-genai clients (useful in tests)."""
+    _client_cache.clear()
+
+
+def collect_new_items(
+    fetch_results: Sequence[FetchResult],
+    *,
+    known_urls: AbstractSet[str] = frozenset(),
+) -> list[FetchedItem]:
+    """Return deduplicated items from ok fetch results not already in known_urls."""
+    seen: set[str] = set()
+    fresh: list[FetchedItem] = []
+
+    for result in fetch_results:
+        if result.status != "ok":
+            continue
+        for item in result.items:
+            url = item.url.strip()
+            if not url or url in seen or url in known_urls:
+                continue
+            seen.add(url)
+            fresh.append(item)
+
+    return fresh
+
+
+def build_user_prompt(topic_name: str, items: Sequence[FetchedItem]) -> str:
+    """Build the structured JSON user prompt with defensive truncation and paywall mapping."""
+    payload = [
+        {
+            "title": item.title,
+            "url": item.url.strip(),
+            "type": item.source_type,
+            "is_paywalled": bool(item.is_paywall),
+            "published_at": item.published_at.isoformat() if item.published_at else None,
+            "content": truncate_text(item.content, MAX_ITEM_CHARS),
+        }
+        for item in items
+    ]
+    return (
+        f"Sujet de veille : {topic_name}\n"
+        f"Nombre d'extraits fournis : {len(payload)}\n"
+        "Produis un briefing structuré respectant strictement le schéma demandé.\n\n"
+        f"Sources :\n{json.dumps(payload, ensure_ascii=False, indent=2)}"
+    )
+
+
+def _reconcile_output(output: BriefingOutput, items: Sequence[FetchedItem]) -> BriefingOutput:
+    """Enforce exact URLs, source types, and FetchedItem.is_paywall -> SourceRef.is_paywalled."""
+    by_url = {item.url.strip(): item for item in items}
+    reconciled_cards: list[BriefingCard] = []
+
+    for card in output.cards:
+        reconciled_sources: list[SourceRef] = []
+        seen_urls: set[str] = set()
+
+        for src in card.sources:
+            url = src.url.strip()
+            matched = by_url.get(url)
+            if matched is None or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            reconciled_sources.append(
+                SourceRef(
+                    title=src.title.strip() or matched.title,
+                    url=matched.url.strip(),
+                    is_paywalled=bool(matched.is_paywall),
+                    type=matched.source_type,
+                )
+            )
+
+        if not reconciled_sources:
+            raise ValueError(
+                "Une carte retournée ne référence aucune URL présente dans les sources fournies."
+            )
+
+        reconciled_cards.append(
+            BriefingCard(
+                title=card.title.strip(),
+                bullets=[bullet.strip() for bullet in card.bullets],
+                deep_dive=card.deep_dive.strip(),
+                sources=reconciled_sources,
+                has_paywall=any(src.is_paywalled for src in reconciled_sources),
+            )
+        )
+
+    return BriefingOutput(
+        overview=output.overview.strip(),
+        reading_time_min=output.reading_time_min,
+        cards=reconciled_cards,
+    )
+
+
+def _extract_response_text(response: Any) -> str:
+    text = getattr(response, "text", None)
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Réponse vide reçue du modèle.")
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Public async API
+# ---------------------------------------------------------------------------
+
+
+async def summarize_items(
+    topic_name: str,
+    items: Sequence[FetchedItem],
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    client: Any | None = None,
+    max_retries: int = MAX_OUTPUT_RETRIES,
+) -> BriefingOutput | None:
+    """Synthesize FetchedItem entries into a validated BriefingOutput.
+
+    Returns ``None`` immediately (without checking the API key or calling Gemini)
+    when ``items`` is empty so incremental refreshes incur zero unnecessary cost.
+    """
+    if not items:
+        return None
+
+    settings = get_settings()
+    resolved_model = (model or settings.gemini_model).strip()
+    if client is None:
+        resolved_key: str | None = _resolve_api_key(api_key)
+        active_client = _get_client(resolved_key)
+    else:
+        raw_key = settings.gemini_api_key if api_key is None else api_key
+        resolved_key = raw_key.strip() if raw_key else None
+        active_client = client
+
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_INSTRUCTION,
+        response_mime_type="application/json",
+        response_schema=BriefingOutput,
+        temperature=0.2,
+    )
+    prompt = build_user_prompt(topic_name, items)
+
+    attempts = max(1, 1 + max(0, max_retries))
+    last_validation_error: str | None = None
+
+    for attempt in range(attempts):
+        try:
+            response = await active_client.aio.models.generate_content(
+                model=resolved_model,
+                contents=prompt,
+                config=config,
+            )
+        except genai_errors.APIError as exc:
+            if _is_auth_error(exc):
+                raise SummarizerAuthError(
+                    "Clé GEMINI_API_KEY invalide ou non autorisée."
+                ) from None
+            safe_detail = _sanitize_error_message(str(exc), resolved_key)
+            raise SummarizerAPIError(
+                f"Erreur lors de l'appel à Gemini ({safe_detail or 'erreur inconnue'})."
+            ) from None
+        except Exception as exc:
+            if _is_auth_error(exc):
+                raise SummarizerAuthError(
+                    "Clé GEMINI_API_KEY invalide ou non autorisée."
+                ) from None
+            safe_detail = _sanitize_error_message(str(exc), resolved_key)
+            raise SummarizerAPIError(
+                f"Impossible de joindre Gemini ({safe_detail or 'erreur réseau'})."
+            ) from None
+
+        try:
+            raw_json = _extract_response_text(response)
+            parsed = BriefingOutput.model_validate_json(raw_json)
+            return _reconcile_output(parsed, items)
+        except (ValidationError, ValueError) as exc:
+            last_validation_error = _sanitize_error_message(str(exc), resolved_key)
+            if attempt + 1 < attempts:
+                continue
+
+    raise SummarizerOutputError(
+        "La synthèse retournée par Gemini ne respecte pas le format attendu."
+        + (f" ({last_validation_error[:200]})" if last_validation_error else "")
+    )

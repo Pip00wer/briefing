@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.engine import Engine
 from sqlmodel import Session
 
-from app.database import create_db_engine, get_session, init_db
+from app.database import create_db_engine, get_engine, init_db
 from app.main import app
 
 
@@ -35,11 +35,10 @@ def db_session(test_engine: Engine) -> Generator[Session, None, None]:
 def client(test_engine: Engine) -> Generator[TestClient, None, None]:
     """Provide a FastAPI TestClient wired to the isolated temporary database."""
 
-    def _override_get_session() -> Generator[Session, None, None]:
-        with Session(test_engine) as session:
-            yield session
+    def _override_get_engine() -> Engine:
+        return test_engine
 
-    app.dependency_overrides[get_session] = _override_get_session
+    app.dependency_overrides[get_engine] = _override_get_engine
     try:
         with TestClient(app) as test_client:
             yield test_client
