@@ -1,0 +1,15 @@
+node_modules/
+dist/
+dist-ssr/
+.env
+.env.*
+!.env.example
+*.log
+.eslintcache
+.vite/
+coverage/
+.git/
+.gitignore
+.DS_Store
+.vscode/
+.idea/
