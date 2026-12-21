@@ -17,11 +17,11 @@ Ce document recense les chantiers prioritaires identifiés suite à l'audit du d
 - [`backend/tests/test_fetcher.py`](../backend/tests/test_fetcher.py)
 
 **Actions :**
-- [ ] **Sauter le fetch HTML pour les newsletters déjà complètes** : dans `_extract_item_content`, court-circuiter `safe_get` lorsque le texte RSS nettoyé (`<content:encoded>` / `<description>`) atteint ou dépasse `MAX_ITEM_CHARS` (ou un seuil ~600–1 200 car.) afin d'éviter la latence et les faux `403` Cloudflare.
-- [ ] **Traitement dédié des flux Google News (`news.google.com/rss/articles/*`)** : ne pas tenter de scraper ces pages wrapper JS ; utiliser directement le titre, le chapô RSS et le nom d'éditeur issu du flux.
-- [ ] **Paralléliser l'extraction des articles** : dans `fetch_source`, remplacer la boucle séquentielle sur `_extract_item_content` par une exécution bornée via `asyncio.Semaphore`.
-- [ ] **Supprimer les faux positifs paywall** : ne poser `is_paywall = True` que sur de vrais signaux (`_PAYWALL_STATUS_CODES` ou `_PAYWALL_PATTERNS`), et non sur un échec générique ou un contenu court de `trafilatura`.
-- [ ] **Couvrir ces cas dans les tests** : ajouter/adapter les tests isolés dans `backend/tests/test_fetcher.py` (newsletters complètes, URLs Google News, extraction concurrente, distinction échec `trafilatura` vs paywall réel).
+- [x] **Sauter le fetch HTML pour les newsletters déjà complètes** : dans `_extract_item_content`, court-circuiter `safe_get` lorsque le texte RSS nettoyé (`<content:encoded>` / `<description>`) atteint ou dépasse `MAX_ITEM_CHARS` (ou un seuil ~600–1 200 car.) afin d'éviter la latence et les faux `403` Cloudflare.
+- [x] **Traitement dédié des flux Google News (`news.google.com/rss/articles/*`)** : ne pas tenter de scraper ces pages wrapper JS ; utiliser directement le titre, le chapô RSS et le nom d'éditeur issu du flux.
+- [x] **Paralléliser l'extraction des articles** : dans `fetch_source`, remplacer la boucle séquentielle sur `_extract_item_content` par une exécution bornée via `asyncio.Semaphore`.
+- [x] **Supprimer les faux positifs paywall** : ne poser `is_paywall = True` que sur de vrais signaux (`_PAYWALL_STATUS_CODES` ou `_PAYWALL_PATTERNS`), et non sur un échec générique ou un contenu court de `trafilatura`.
+- [x] **Couvrir ces cas dans les tests** : ajouter/adapter les tests isolés dans `backend/tests/test_fetcher.py` (newsletters complètes, URLs Google News, extraction concurrente, distinction échec `trafilatura` vs paywall réel).
 
 ---
 

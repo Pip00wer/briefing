@@ -27,9 +27,17 @@ DEFAULT_TIMEOUT_SECONDS = 10.0
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # ~2 MiB
 MAX_REDIRECTS = 5
 MAX_ITEM_CHARS = 1200
+FULL_RSS_CONTENT_THRESHOLD = 800
 DEFAULT_MAX_ITEMS_PER_SOURCE = 10
 DEFAULT_CONCURRENCY = 5
 USER_AGENT = "BriefingPersonnel/0.1 (+self-hosted personal briefing reader)"
+
+_GOOGLE_NEWS_HOST = "news.google.com"
+_GOOGLE_NEWS_ARTICLE_PREFIXES = (
+    "/rss/articles/",
+    "/articles/",
+    "/__i/rss/rd/articles/",
+)
 
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _PAYWALL_STATUS_CODES = frozenset({401, 402, 403, 451})
@@ -166,11 +174,15 @@ def _strip_html(raw_html: str) -> str:
     return html.unescape(parser.get_text())
 
 
+def _normalize_whitespace(text: str) -> str:
+    normalized = re.sub(r"[^\S\n]+", " ", text)
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+    return "\n".join(line.strip() for line in normalized.splitlines()).strip()
+
+
 def truncate_text(text: str, max_chars: int = MAX_ITEM_CHARS) -> str:
     """Normalize whitespace and truncate text to at most max_chars characters."""
-    normalized = re.sub(r"[ \t\r\f\v]+", " ", text)
-    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
-    normalized = "\n".join(line.strip() for line in normalized.splitlines()).strip()
+    normalized = _normalize_whitespace(text)
     if len(normalized) <= max_chars:
         return normalized
     if max_chars <= 1:
@@ -201,6 +213,35 @@ def _extract_entry_html(entry: feedparser.FeedParserDict) -> str:
             return first_val
     summary = entry.get("summary") or entry.get("description") or ""
     return summary if isinstance(summary, str) else ""
+
+
+def _extract_entry_publisher(entry: feedparser.FeedParserDict) -> str | None:
+    source = entry.get("source")
+    if isinstance(source, dict):
+        raw = source.get("title")
+        if isinstance(raw, str) and raw.strip():
+            cleaned = _normalize_whitespace(_strip_html(raw))
+            return cleaned or None
+    return None
+
+
+def _is_google_news_article_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return host == _GOOGLE_NEWS_HOST and parsed.path.startswith(_GOOGLE_NEWS_ARTICLE_PREFIXES)
+
+
+def _build_google_news_content(
+    title: str,
+    rss_text: str,
+    publisher: str | None,
+) -> str:
+    parts: list[str] = [title] if title else []
+    if rss_text and rss_text.casefold() != title.casefold():
+        parts.append(rss_text)
+    if publisher:
+        parts.append(f"Éditeur : {publisher}")
+    return "\n".join(parts) or title
 
 
 def _extract_text_with_trafilatura(raw_html: str, url: str | None = None) -> str | None:
@@ -390,9 +431,10 @@ async def _extract_item_content(
     max_redirects: int,
     max_chars: int,
     resolver: DnsResolver,
+    publisher: str | None = None,
 ) -> tuple[str, bool]:
     """Return (truncated_content, is_paywall) without ever bypassing paywalls."""
-    rss_text = _strip_html(entry_html)
+    rss_text = _normalize_whitespace(_strip_html(entry_html))
     rss_paywall = _looks_paywalled(rss_text)
 
     if source_type == "github_release":
@@ -400,8 +442,18 @@ async def _extract_item_content(
         body = extracted if extracted and len(extracted) >= 40 else (rss_text or title)
         return truncate_text(body, max_chars), False
 
+    # Google News links point to JS redirect wrappers; rely directly on feed metadata.
+    if _is_google_news_article_url(entry_url):
+        body = _build_google_news_content(title, rss_text, publisher)
+        return truncate_text(body, max_chars), rss_paywall
+
     if not fetch_articles:
         return truncate_text(rss_text or title, max_chars), rss_paywall
+
+    # Complete newsletters in RSS need no extra HTML fetch (avoids latency and Cloudflare 403s).
+    full_rss_threshold = min(FULL_RSS_CONTENT_THRESHOLD, max_chars)
+    if len(rss_text) >= full_rss_threshold:
+        return truncate_text(rss_text, max_chars), rss_paywall
 
     try:
         article_resp = await safe_get(
@@ -425,21 +477,13 @@ async def _extract_item_content(
     article_html = article_resp.content.decode("utf-8", errors="replace")
     extracted = await asyncio.to_thread(_extract_text_with_trafilatura, article_html, entry_url)
 
-    # Empty extraction on an HTTP 200 article or explicit paywall wording:
-    # treat as gated/truncated and fall back cleanly to RSS title + chapô.
     if not extracted:
-        return truncate_text(rss_text or title, max_chars), True
+        html_paywall = _looks_paywalled(_strip_html(article_html))
+        return truncate_text(rss_text or title, max_chars), (rss_paywall or html_paywall)
 
-    is_paywall = (
-        rss_paywall
-        or _looks_paywalled(extracted)
-        or (len(extracted) < 120 and len(rss_text) > len(extracted) * 1.5)
-    )
-    if is_paywall:
-        best_signal = rss_text if len(rss_text) >= len(extracted) else extracted
-        return truncate_text(best_signal or title, max_chars), True
-
-    return truncate_text(extracted, max_chars), False
+    is_paywall = rss_paywall or _looks_paywalled(extracted)
+    best_text = rss_text if len(rss_text) > len(extracted) else extracted
+    return truncate_text(best_text or title, max_chars), is_paywall
 
 
 async def fetch_source(
@@ -451,6 +495,7 @@ async def fetch_source(
     max_redirects: int = MAX_REDIRECTS,
     max_chars: int = MAX_ITEM_CHARS,
     max_items: int = DEFAULT_MAX_ITEMS_PER_SOURCE,
+    article_concurrency: int = DEFAULT_CONCURRENCY,
     fetch_articles: bool = True,
     resolver: DnsResolver = _default_dns_resolve,
 ) -> FetchResult:
@@ -515,7 +560,9 @@ async def fetch_source(
             feed_title_raw.strip() if isinstance(feed_title_raw, str) and feed_title_raw else None
         )
 
-        items: list[FetchedItem] = []
+        pending_entries: list[
+            tuple[str, str, str, str | None, datetime | None, str | None]
+        ] = []
         seen_urls: set[str] = set()
         for entry in parsed.entries[:max_items]:
             raw_link = entry.get("link") or entry.get("id") or ""
@@ -529,31 +576,57 @@ async def fetch_source(
             raw_title = entry.get("title")
             title = truncate_text(_strip_html(str(raw_title or "")), max_chars=240) or entry_url
             entry_html = _extract_entry_html(entry)
-            content, is_paywall = await _extract_item_content(
-                active_client,
-                entry_url=entry_url,
-                title=title,
-                entry_html=entry_html,
-                source_type=source_type,
-                fetch_articles=fetch_articles,
-                max_bytes=max_bytes,
-                max_redirects=max_redirects,
-                max_chars=max_chars,
-                resolver=resolver,
-            )
-
+            publisher = _extract_entry_publisher(entry)
+            published_at = _parse_entry_datetime(entry)
             external_id = entry.get("id")
-            items.append(
-                FetchedItem(
-                    url=entry_url,
-                    title=title,
-                    content=content,
-                    published_at=_parse_entry_datetime(entry),
-                    source_type=source_type,
-                    is_paywall=is_paywall,
-                    external_id=str(external_id) if external_id else None,
+            pending_entries.append(
+                (
+                    entry_url,
+                    title,
+                    entry_html,
+                    publisher,
+                    published_at,
+                    str(external_id) if external_id else None,
                 )
             )
+
+        semaphore = asyncio.Semaphore(max(1, article_concurrency))
+
+        async def _extract_one(
+            entry_url: str,
+            title: str,
+            entry_html: str,
+            publisher: str | None,
+            published_at: datetime | None,
+            external_id: str | None,
+        ) -> FetchedItem:
+            async with semaphore:
+                content, is_paywall = await _extract_item_content(
+                    active_client,
+                    entry_url=entry_url,
+                    title=title,
+                    entry_html=entry_html,
+                    source_type=source_type,
+                    fetch_articles=fetch_articles,
+                    max_bytes=max_bytes,
+                    max_redirects=max_redirects,
+                    max_chars=max_chars,
+                    resolver=resolver,
+                    publisher=publisher,
+                )
+            return FetchedItem(
+                url=entry_url,
+                title=title,
+                content=content,
+                published_at=published_at,
+                source_type=source_type,
+                is_paywall=is_paywall,
+                external_id=external_id,
+            )
+
+        items = list(
+            await asyncio.gather(*(_extract_one(*entry_data) for entry_data in pending_entries))
+        )
 
         return FetchResult(
             source_url=normalized_url,
