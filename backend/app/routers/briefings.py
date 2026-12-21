@@ -28,7 +28,7 @@ from app.schemas import (
     TopicCloneRequest,
     TopicDetailRead,
 )
-from app.services import fetcher, summarizer
+from app.services import ai_models, fetcher, summarizer
 from app.utils import normalize_article_url
 
 router = APIRouter(tags=["briefings"])
@@ -255,6 +255,7 @@ async def refresh_topic_briefing(
         latest_row = recent_rows[0] if recent_rows else None
         latest_briefing = _serialize_briefing(latest_row) if latest_row is not None else None
         known_urls = _extract_known_urls(recent_rows)
+        model_selection = ai_models.get_effective_model_selection(session)
 
     latest_payload = latest_briefing.model_dump(mode="json") if latest_briefing else None
     refresh_lock = _get_topic_refresh_lock(topic_id)
@@ -385,13 +386,22 @@ async def refresh_topic_briefing(
                 },
             )
 
+            attempts: list[summarizer.GeminiAttemptLog] = []
             try:
-                output = await summarizer.summarize_items(topic_name, fresh_items)
+                output = await summarizer.summarize_items(
+                    topic_name,
+                    fresh_items,
+                    model=model_selection.primary_model,
+                    fallback_model=model_selection.fallback_model,
+                    on_attempt=attempts.append,
+                )
             except summarizer.SummarizerError as exc:
+                ai_models.record_usage_attempts(db_engine, "summarize", attempts)
                 _persist_source_cache(db_engine, results, include_ok=False)
                 yield _format_sse("error", {"code": exc.code, "message": str(exc)})
                 return
             except Exception:
+                ai_models.record_usage_attempts(db_engine, "summarize", attempts)
                 _persist_source_cache(db_engine, results, include_ok=False)
                 yield _format_sse(
                     "error",
@@ -401,6 +411,8 @@ async def refresh_topic_briefing(
                     },
                 )
                 return
+
+            ai_models.record_usage_attempts(db_engine, "summarize", attempts)
 
             if output is None:
                 _persist_source_cache(db_engine, results, include_ok=True)

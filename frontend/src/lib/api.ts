@@ -1,4 +1,7 @@
 import type {
+  AIModelLimitsPayload,
+  AIModelSelectionPayload,
+  AIModelsOverviewRead,
   BriefingHistoryResponse,
   BriefingRead,
   PublicTopicBriefingRead,
@@ -189,5 +192,35 @@ export async function clonePublicTopic(
   return requestJson<TopicDetailRead>(`/api/public/${encodeURIComponent(slug)}/clone`, {
     method: 'POST',
     body: JSON.stringify(payload ?? {}),
+  })
+}
+
+export async function getModelsOverview(refresh = false): Promise<AIModelsOverviewRead> {
+  const query = refresh ? '?refresh=true' : ''
+  return requestJson<AIModelsOverviewRead>(`/api/models${query}`)
+}
+
+export async function updateModelSelection(
+  payload: AIModelSelectionPayload,
+): Promise<AIModelsOverviewRead> {
+  return requestJson<AIModelsOverviewRead>('/api/models/selection', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function resetModelSelection(): Promise<AIModelsOverviewRead> {
+  return requestJson<AIModelsOverviewRead>('/api/models/selection', {
+    method: 'DELETE',
+  })
+}
+
+export async function updateModelLimits(
+  modelId: string,
+  payload: AIModelLimitsPayload,
+): Promise<AIModelsOverviewRead> {
+  return requestJson<AIModelsOverviewRead>(`/api/models/${encodeURIComponent(modelId)}/limits`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
   })
 }

@@ -157,3 +157,56 @@ export interface SseErrorEvent {
   code: string
   message: string
 }
+
+export interface AIModelUsageRead {
+  rpm_used: number
+  tpm_used: number
+  rpd_used: number
+  total_requests_24h: number
+  total_tokens_24h: number
+  ok_24h: number
+  unavailable_24h: number
+  rate_limited_24h: number
+  error_24h: number
+  last_error_at: string | null
+  last_error_status: string | null
+}
+
+export interface AIModelInfoRead {
+  id: string
+  display_name: string
+  description: string | null
+  version: string | null
+  input_token_limit: number | null
+  output_token_limit: number | null
+  thinking_supported: boolean
+  from_api: boolean
+  rpm_limit: number | null
+  tpm_limit: number | null
+  rpd_limit: number | null
+  usage: AIModelUsageRead
+}
+
+export interface AIModelsOverviewRead {
+  primary_model: string
+  fallback_model: string | null
+  configured_primary_model: string | null
+  configured_fallback_model: string | null
+  env_primary_model: string
+  env_fallback_model: string | null
+  list_source: 'api' | 'cache' | 'fallback'
+  notice: string | null
+  fetched_at: string | null
+  models: AIModelInfoRead[]
+}
+
+export interface AIModelSelectionPayload {
+  primary_model?: string | null
+  fallback_model?: string | null
+}
+
+export interface AIModelLimitsPayload {
+  rpm_limit: number | null
+  tpm_limit: number | null
+  rpd_limit: number | null
+}

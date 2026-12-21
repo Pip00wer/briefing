@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, clonePublicTopic, updateSource } from '../api'
-import type { SourceRead } from '../../types/api'
+import {
+  ApiError,
+  clonePublicTopic,
+  getModelsOverview,
+  resetModelSelection,
+  updateModelLimits,
+  updateModelSelection,
+  updateSource,
+} from '../api'
+import type { AIModelsOverviewRead, SourceRead } from '../../types/api'
 
 describe('api client helpers', () => {
   afterEach(() => {
@@ -107,5 +115,64 @@ describe('api client helpers', () => {
     )
 
     await expect(clonePublicTopic('inconnu')).rejects.toBeInstanceOf(ApiError)
+  })
+
+  it('calls /api/models endpoints for overview, selection, reset, and limits', async () => {
+    const overview: AIModelsOverviewRead = {
+      primary_model: 'gemini-2.5-flash',
+      fallback_model: 'gemini-2.5-flash-lite',
+      configured_primary_model: null,
+      configured_fallback_model: null,
+      env_primary_model: 'gemini-2.5-flash',
+      env_fallback_model: 'gemini-2.5-flash-lite',
+      list_source: 'api',
+      notice: null,
+      fetched_at: '2026-12-21T16:00:00Z',
+      models: [],
+    }
+
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify(overview), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(getModelsOverview(true)).resolves.toEqual(overview)
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/models?refresh=true', expect.any(Object))
+
+    await updateModelSelection({ primary_model: 'gemini-2.5-pro', fallback_model: null })
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/models/selection',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ primary_model: 'gemini-2.5-pro', fallback_model: null }),
+      }),
+    )
+
+    await updateModelLimits('gemini-2.5-pro', {
+      rpm_limit: 5,
+      tpm_limit: 250000,
+      rpd_limit: 100,
+    })
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      '/api/models/gemini-2.5-pro/limits',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ rpm_limit: 5, tpm_limit: 250000, rpd_limit: 100 }),
+      }),
+    )
+
+    await resetModelSelection()
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      4,
+      '/api/models/selection',
+      expect.objectContaining({ method: 'DELETE' }),
+    )
   })
 })

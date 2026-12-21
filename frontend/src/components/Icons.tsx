@@ -244,3 +244,23 @@ export function SearchIcon(props: IconProps) {
     </svg>
   )
 }
+
+export function SlidersIcon(props: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13" />
+      <circle cx="7" cy="5.5" r="1.5" fill="currentColor" />
+      <circle cx="13" cy="10" r="1.5" fill="currentColor" />
+      <circle cx="8.5" cy="14.5" r="1.5" fill="currentColor" />
+    </svg>
+  )
+}
