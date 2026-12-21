@@ -53,12 +53,27 @@ engine: Engine = create_db_engine(
 )
 
 
+def _ensure_briefings_seen_urls_column(target_engine: Engine) -> None:
+    """Idempotently add briefings.seen_urls_json on pre-existing SQLite databases."""
+    if target_engine.dialect.name != "sqlite":
+        return
+    with target_engine.begin() as connection:
+        columns = {
+            row[1]
+            for row in connection.execute(text("PRAGMA table_info(briefings);")).fetchall()
+        }
+        if "seen_urls_json" not in columns:
+            connection.execute(text("ALTER TABLE briefings ADD COLUMN seen_urls_json TEXT;"))
+
+
 def init_db(target_engine: Engine | None = None) -> None:
     """Create all database tables if they do not exist yet."""
     # Ensure ORM models are registered on SQLModel.metadata before create_all.
     import app.models  # noqa: F401
 
-    SQLModel.metadata.create_all(target_engine or engine)
+    resolved_engine = target_engine or engine
+    SQLModel.metadata.create_all(resolved_engine)
+    _ensure_briefings_seen_urls_column(resolved_engine)
 
 
 def get_engine() -> Engine:

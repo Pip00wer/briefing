@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import calendar
 import html
 import ipaddress
 import json
 import re
 import socket
-import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 from typing import Literal
 from urllib.parse import urljoin, urlparse
@@ -21,7 +21,7 @@ import feedparser
 import httpx
 import trafilatura
 
-from app.utils import SourceType, normalize_source_url
+from app.utils import SourceType, normalize_article_url, normalize_source_url
 
 DEFAULT_TIMEOUT_SECONDS = 10.0
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # ~2 MiB
@@ -29,6 +29,7 @@ MAX_REDIRECTS = 5
 MAX_ITEM_CHARS = 1200
 FULL_RSS_CONTENT_THRESHOLD = 800
 DEFAULT_MAX_ITEMS_PER_SOURCE = 10
+DEFAULT_MAX_ITEM_AGE = timedelta(days=7)
 DEFAULT_CONCURRENCY = 5
 USER_AGENT = "BriefingPersonnel/0.1 (+self-hosted personal briefing reader)"
 
@@ -195,12 +196,18 @@ def truncate_text(text: str, max_chars: int = MAX_ITEM_CHARS) -> str:
     return cutoff.rstrip(" ,;:-") + "…"
 
 
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
 def _parse_entry_datetime(entry: feedparser.FeedParserDict) -> datetime | None:
     parsed = entry.get("published_parsed") or entry.get("updated_parsed")
     if parsed is None:
         return None
     try:
-        return datetime.fromtimestamp(time.mktime(parsed), tz=UTC)
+        return datetime.fromtimestamp(calendar.timegm(parsed), tz=UTC)
     except (OverflowError, TypeError, ValueError):
         return None
 
@@ -495,6 +502,8 @@ async def fetch_source(
     max_redirects: int = MAX_REDIRECTS,
     max_chars: int = MAX_ITEM_CHARS,
     max_items: int = DEFAULT_MAX_ITEMS_PER_SOURCE,
+    max_age: timedelta | None = DEFAULT_MAX_ITEM_AGE,
+    now: datetime | None = None,
     article_concurrency: int = DEFAULT_CONCURRENCY,
     fetch_articles: bool = True,
     resolver: DnsResolver = _default_dns_resolve,
@@ -560,26 +569,33 @@ async def fetch_source(
             feed_title_raw.strip() if isinstance(feed_title_raw, str) and feed_title_raw else None
         )
 
-        pending_entries: list[
-            tuple[str, str, str, str | None, datetime | None, str | None]
-        ] = []
+        cutoff: datetime | None = None
+        if max_age is not None:
+            reference_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+            cutoff = reference_now - max_age
+
+        candidates: list[tuple[str, str, str, str | None, datetime | None, str | None]] = []
         seen_urls: set[str] = set()
-        for entry in parsed.entries[:max_items]:
+        for entry in parsed.entries:
             raw_link = entry.get("link") or entry.get("id") or ""
-            entry_url = raw_link.strip() if isinstance(raw_link, str) else ""
-            if not entry_url or urlparse(entry_url).scheme.lower() not in {"http", "https"}:
+            raw_url = raw_link.strip() if isinstance(raw_link, str) else ""
+            if not raw_url or urlparse(raw_url).scheme.lower() not in {"http", "https"}:
                 continue
-            if entry_url in seen_urls:
+            entry_url = normalize_article_url(raw_url)
+            if not entry_url or entry_url in seen_urls:
                 continue
             seen_urls.add(entry_url)
+
+            published_at = _parse_entry_datetime(entry)
+            if cutoff is not None and published_at is not None and published_at < cutoff:
+                continue
 
             raw_title = entry.get("title")
             title = truncate_text(_strip_html(str(raw_title or "")), max_chars=240) or entry_url
             entry_html = _extract_entry_html(entry)
             publisher = _extract_entry_publisher(entry)
-            published_at = _parse_entry_datetime(entry)
             external_id = entry.get("id")
-            pending_entries.append(
+            candidates.append(
                 (
                     entry_url,
                     title,
@@ -589,6 +605,12 @@ async def fetch_source(
                     str(external_id) if external_id else None,
                 )
             )
+
+        # Keep dated items newest-first; undated entries stay at the end in feed order.
+        dated_entries = [entry for entry in candidates if entry[4] is not None]
+        undated_entries = [entry for entry in candidates if entry[4] is None]
+        dated_entries.sort(key=lambda entry: _ensure_utc(entry[4]), reverse=True)  # type: ignore[arg-type]
+        pending_entries = (dated_entries + undated_entries)[:max_items]
 
         semaphore = asyncio.Semaphore(max(1, article_concurrency))
 
@@ -673,6 +695,8 @@ async def fetch_sources(
     max_redirects: int = MAX_REDIRECTS,
     max_chars: int = MAX_ITEM_CHARS,
     max_items: int = DEFAULT_MAX_ITEMS_PER_SOURCE,
+    max_age: timedelta | None = DEFAULT_MAX_ITEM_AGE,
+    now: datetime | None = None,
     max_concurrency: int = DEFAULT_CONCURRENCY,
     fetch_articles: bool = True,
     resolver: DnsResolver = _default_dns_resolve,
@@ -696,6 +720,8 @@ async def fetch_sources(
                 max_redirects=max_redirects,
                 max_chars=max_chars,
                 max_items=max_items,
+                max_age=max_age,
+                now=now,
                 fetch_articles=fetch_articles,
                 resolver=resolver,
             )

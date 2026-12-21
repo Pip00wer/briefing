@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
 from app.models import Briefing, Source, TopicSource
-from app.utils import build_google_news_rss_url, normalize_source_url
+from app.utils import build_google_news_rss_url, normalize_article_url, normalize_source_url
 
 
 @pytest.mark.parametrize(
@@ -40,6 +40,35 @@ from app.utils import build_google_news_rss_url, normalize_source_url
 )
 def test_normalize_source_url(raw_url: str, expected_url: str, expected_type: str) -> None:
     assert normalize_source_url(raw_url) == (expected_url, expected_type)
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_url"),
+    [
+        (
+            "https://example.com/news/story?utm_source=rss&utm_medium=feed&fbclid=IwAR123",
+            "https://example.com/news/story",
+        ),
+        (
+            "HTTPS://Example.COM:443/article?id=42&UTM_CAMPAIGN=spring&gclid=abc#comments",
+            "https://example.com/article?id=42",
+        ),
+        (
+            "http://example.com:80/post?lang=fr&mc_cid=1&mc_eid=2&igshid=xyz",
+            "http://example.com/post?lang=fr",
+        ),
+        (
+            "https://example.com:8443/post?ref_src=twsrc&keep=yes",
+            "https://example.com:8443/post?keep=yes",
+        ),
+        (
+            "https://news.google.com/rss/articles/CBMiTestWrapper123?oc=5",
+            "https://news.google.com/rss/articles/CBMiTestWrapper123?oc=5",
+        ),
+    ],
+)
+def test_normalize_article_url(raw_url: str, expected_url: str) -> None:
+    assert normalize_article_url(raw_url) == expected_url
 
 
 def test_topics_crud_and_unique_slugs(client: TestClient) -> None:
