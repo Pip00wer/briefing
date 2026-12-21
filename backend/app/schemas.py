@@ -117,6 +117,40 @@ class SourceKeywordAttach(BaseModel):
         return cleaned or None
 
 
+class SourceDiscoverRequest(BaseModel):
+    """Payload to discover public RSS/Atom/GitHub sources for a topic."""
+
+    query: str | None = Field(default=None, max_length=200)
+    lang: KeywordLang = "fr"
+    max_results: int = Field(default=6, ge=1, le=10)
+
+    @field_validator("query")
+    @classmethod
+    def strip_query(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class DiscoveredSource(BaseModel):
+    """A validated, SSRF-safe public source suggestion ready to attach."""
+
+    url: str
+    title: str
+    type: SourceTypeLiteral
+    description: str | None = None
+
+
+class SourceDiscoverResponse(BaseModel):
+    """Response returned by assisted source discovery."""
+
+    query: str
+    grounding_used: bool
+    notice: str | None = None
+    suggestions: list[DiscoveredSource] = Field(default_factory=list)
+
+
 class SourceRead(BaseModel):
     """Source representation attached to a topic."""
 
