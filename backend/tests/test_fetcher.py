@@ -9,6 +9,7 @@ import pytest
 
 from app.services import fetcher
 from app.services.fetcher import (
+    FULL_RSS_CONTENT_THRESHOLD,
     MAX_ITEM_CHARS,
     SourceTarget,
     SSRFBlockedError,
@@ -314,5 +315,263 @@ def test_fetch_sources_isolates_failing_source() -> None:
         assert results[0].status_code == 500
         assert results[1].status == "ok"
         assert len(results[1].items) == 1
+
+    asyncio.run(run())
+
+
+def test_complete_newsletter_in_rss_skips_article_fetch() -> None:
+    long_newsletter_text = " ".join(["newsletter"] * 200)
+    assert len(long_newsletter_text) > MAX_ITEM_CHARS
+    assert len(long_newsletter_text) >= FULL_RSS_CONTENT_THRESHOLD
+
+    newsletter_rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Newsletter Hebdo</title>
+    <item>
+      <title>Édition complète</title>
+      <link>https://newsletter.example.com/p/edition-42</link>
+      <guid>nl-42</guid>
+      <description>Petit résumé.</description>
+      <content:encoded><![CDATA[<p>{long_newsletter_text}</p>]]></content:encoded>
+    </item>
+  </channel>
+</rss>
+""".encode()
+
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if str(request.url).endswith("/feed.xml"):
+            return httpx.Response(200, content=newsletter_rss)
+        # Would simulate a Cloudflare 403 if mistakenly fetched
+        return httpx.Response(403, content=b"Cloudflare block")
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            result = await fetch_source(
+                "https://newsletter.example.com/feed.xml",
+                client=client,
+                resolver=_public_dns,
+            )
+
+        assert requested_urls == ["https://newsletter.example.com/feed.xml"]
+        assert result.status == "ok"
+        assert len(result.items) == 1
+        item = result.items[0]
+        assert item.is_paywall is False
+        assert len(item.content) <= MAX_ITEM_CHARS
+        assert item.content.startswith("newsletter")
+
+    asyncio.run(run())
+
+
+def test_google_news_rss_skips_wrapper_scrape_and_uses_feed_metadata() -> None:
+    google_news_rss = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>"FastAPI" - Google Actualités</title>
+    <item>
+      <title>FastAPI dépasse les attentes en 2026 - Journal du Net</title>
+      <link>https://news.google.com/rss/articles/CBMiTestWrapper123?oc=5</link>
+      <guid isPermaLink="false">CBMiTestWrapper123</guid>
+      <pubDate>Mon, 21 Dec 2026 09:00:00 GMT</pubDate>
+      <description>
+        &lt;p&gt;Une adoption massive dans les architectures Python modernes.&lt;/p&gt;
+      </description>
+      <source url="https://www.journaldunet.com">Journal du Net</source>
+    </item>
+  </channel>
+</rss>
+""".encode()
+
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if "/rss/search" in str(request.url):
+            return httpx.Response(200, content=google_news_rss)
+        raise AssertionError(f"Unexpected wrapper scrape for {request.url}")
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            result = await fetch_source(
+                "https://news.google.com/rss/search?q=FastAPI&hl=fr&gl=FR&ceid=FR:fr",
+                client=client,
+                resolver=_public_dns,
+            )
+
+        assert requested_urls == [
+            "https://news.google.com/rss/search?q=FastAPI&hl=fr&gl=FR&ceid=FR:fr"
+        ]
+        assert result.status == "ok"
+        assert len(result.items) == 1
+        item = result.items[0]
+        assert item.is_paywall is False
+        assert "FastAPI dépasse les attentes en 2026" in item.content
+        assert "Une adoption massive dans les architectures Python modernes." in item.content
+        assert "Journal du Net" in item.content
+
+    asyncio.run(run())
+
+
+def test_fetch_source_extracts_articles_concurrently_with_semaphore_bound() -> None:
+    items_xml = "\n".join(
+        f"""
+    <item>
+      <title>Article {i}</title>
+      <link>https://news.example.com/articles/{i}</link>
+      <guid>art-{i}</guid>
+      <description>Chapô court {i}.</description>
+    </item>"""
+        for i in range(6)
+    )
+    rss_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Multi</title>{items_xml}</channel></rss>
+""".encode()
+
+    in_flight = 0
+    max_in_flight = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, max_in_flight
+        url = str(request.url)
+        if url.endswith("/rss.xml"):
+            return httpx.Response(200, content=rss_payload)
+
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.03)
+            article_id = url.rsplit("/", 1)[-1]
+            html_body = (
+                f"<html><body><article><p>Contenu détaillé de l'article {article_id} "
+                + ("texte " * 30)
+                + "</p></article></body></html>"
+            )
+            return httpx.Response(200, content=html_body.encode())
+        finally:
+            in_flight -= 1
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with patch.object(
+                fetcher.trafilatura,
+                "extract",
+                side_effect=lambda raw_html, **_kwargs: (
+                    raw_html.split("<p>", 1)[1].split("</p>", 1)[0]
+                    if "<p>" in raw_html
+                    else None
+                ),
+            ):
+                result = await fetch_source(
+                    "https://news.example.com/rss.xml",
+                    client=client,
+                    article_concurrency=3,
+                    resolver=_public_dns,
+                )
+
+        assert result.status == "ok"
+        assert [item.title for item in result.items] == [f"Article {i}" for i in range(6)]
+        assert max_in_flight > 1
+        assert max_in_flight <= 3
+
+    asyncio.run(run())
+
+
+def test_trafilatura_failure_and_short_content_do_not_trigger_false_paywall() -> None:
+    rss_payload = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Journal Ouvert</title>
+    <item>
+      <title>Page JS sans paywall</title>
+      <link>https://news.example.com/articles/spa-page</link>
+      <guid>spa-1</guid>
+      <description>
+        Résumé RSS détaillé de la page rendue côté client sans aucun mur payant.
+      </description>
+    </item>
+    <item>
+      <title>Brève courte</title>
+      <link>https://news.example.com/articles/short-note</link>
+      <guid>short-1</guid>
+      <description>
+        Chapô RSS assez long décrivant cette brève ouverte à tous les lecteurs.
+      </description>
+    </item>
+    <item>
+      <title>Article payant réel</title>
+      <link>https://news.example.com/articles/real-paywall</link>
+      <guid>pw-1</guid>
+      <description>Début de l'enquête disponible gratuitement.</description>
+    </item>
+    <item>
+      <title>Article payant overlay</title>
+      <link>https://news.example.com/articles/overlay-paywall</link>
+      <guid>pw-2</guid>
+      <description>Chapô ouvert du flux RSS.</description>
+    </item>
+  </channel>
+</rss>
+""".encode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/rss.xml"):
+            return httpx.Response(200, content=rss_payload)
+        if url.endswith("/spa-page"):
+            return httpx.Response(200, content=b"<html><body><div id='app'></div></body></html>")
+        if url.endswith("/short-note"):
+            return httpx.Response(200, content=b"<html><body><p>Note rapide.</p></body></html>")
+        if url.endswith("/real-paywall"):
+            return httpx.Response(
+                200,
+                content=(
+                    b"<html><body><p>Cet article est "
+                    b"r\xc3\xa9serv\xc3\xa9 aux abonn\xc3\xa9s.</p></body></html>"
+                ),
+            )
+        if url.endswith("/overlay-paywall"):
+            return httpx.Response(
+                200,
+                content=b"<html><body><div>Subscribers only</div></body></html>",
+            )
+        return httpx.Response(404)
+
+    def fake_extract(raw_html: str, **_kwargs: object) -> str | None:
+        if "id='app'" in raw_html or "Subscribers only" in raw_html:
+            return None
+        if "Note rapide." in raw_html:
+            return "Note rapide."
+        if "abonnés" in raw_html:
+            return "Cet article est réservé aux abonnés."
+        return None
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with patch.object(fetcher.trafilatura, "extract", side_effect=fake_extract):
+                result = await fetch_source(
+                    "https://news.example.com/rss.xml",
+                    client=client,
+                    resolver=_public_dns,
+                )
+
+        assert result.status == "ok"
+        assert len(result.items) == 4
+
+        spa_item, short_item, paywall_item, overlay_item = result.items
+        assert spa_item.is_paywall is False
+        assert "Résumé RSS détaillé" in spa_item.content
+
+        assert short_item.is_paywall is False
+        assert "Chapô RSS assez long" in short_item.content
+
+        assert paywall_item.is_paywall is True
+        assert "Début de l'enquête" in paywall_item.content
+
+        assert overlay_item.is_paywall is True
+        assert "Chapô ouvert du flux RSS." in overlay_item.content
 
     asyncio.run(run())
