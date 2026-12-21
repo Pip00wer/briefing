@@ -203,10 +203,11 @@ python -m app.services.fetcher --dry-run "https://github.com/fastapi/fastapi"
 
 ## Documentation
 
-- [`PROJECT.md`](PROJECT.md) — vision produit, périmètre, modèle de données et feuille de route.
+- [`PROJECT.md`](PROJECT.md) — vision produit, périmètre, modèle de données et feuille de route V1.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — feuille de route post-V1 : correctifs prioritaires, quick wins, évolutions et dettes techniques.
 - [`.agent/rules/project-rules.md`](.agent/rules/project-rules.md) — règles de code, coûts API, paywalls et workflow Git.
 - [`.agent/workflows/`](.agent/workflows/) — procédures de développement, de release Docker et de test du fetcher.
 
 ## État du projet
 
-Backend (sujets, sources, cache SWR, historique, synthèse IA, streaming SSE, routes publiques), frontend minimaliste et déploiement Docker/Caddy sont en place. La découverte assistée de sources reste à venir — voir la feuille de route de [`PROJECT.md`](PROJECT.md).
+Backend (sujets, sources, cache SWR, historique, synthèse IA, streaming SSE, routes publiques), frontend minimaliste et déploiement Docker/Caddy sont en place. Les correctifs et évolutions identifiés pour l'usage quotidien sont suivis dans [`docs/ROADMAP.md`](docs/ROADMAP.md) (et la découverte assistée de sources dans [`PROJECT.md`](PROJECT.md)).
