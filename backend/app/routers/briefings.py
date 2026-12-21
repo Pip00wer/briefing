@@ -17,7 +17,7 @@ from sqlmodel import Session, select
 
 from app.database import EngineDep, SessionDep
 from app.models import Briefing, Source, Topic, TopicSource
-from app.routers.topics import generate_unique_slug
+from app.routers.topics import generate_unique_slug, to_source_read
 from app.schemas import (
     BriefingCard,
     BriefingHistoryResponse,
@@ -25,7 +25,6 @@ from app.schemas import (
     BriefingRead,
     PublicSourceRead,
     PublicTopicBriefingRead,
-    SourceRead,
     TopicCloneRequest,
     TopicDetailRead,
 )
@@ -120,14 +119,18 @@ def _apply_source_updates(
     *,
     include_ok: bool,
 ) -> None:
-    """Persist HTTP cache headers on Source rows inside an active short session."""
+    """Persist HTTP cache headers and health status on Source rows in a short session."""
     for snap, result in results:
-        if result.status == "error":
-            continue
         if result.status == "ok" and not include_ok:
             continue
         source = session.get(Source, snap.id)
         if source is None:
+            continue
+        if result.status == "error":
+            error_message = (result.error or "Échec de la collecte de la source.").strip()
+            source.last_error = error_message
+            source.last_error_at = result.fetched_at
+            session.add(source)
             continue
         if result.status == "ok":
             source.etag = result.etag
@@ -140,6 +143,8 @@ def _apply_source_updates(
             if result.last_modified is not None:
                 source.last_modified = result.last_modified
         source.last_fetched_at = result.fetched_at
+        source.last_error = None
+        source.last_error_at = None
         session.add(source)
 
 
@@ -314,8 +319,9 @@ async def refresh_topic_briefing(
                 )
 
         # Strict incremental guard: never call Gemini if all sources are 304 or no new items.
+        ordered_results = [res for _, res in sorted(results, key=lambda pair: pair[0].id)]
         fresh_items = summarizer.collect_new_items(
-            [res for _, res in results],
+            ordered_results,
             known_urls=known_urls,
             max_age=fetcher.DEFAULT_MAX_ITEM_AGE,
         )
@@ -332,8 +338,7 @@ async def refresh_topic_briefing(
                 reason = "no_new_items"
                 message = "Aucun nouvel élément détecté — édition en cache conservée."
 
-            if not all_errors:
-                _persist_source_cache(db_engine, results, include_ok=True)
+            _persist_source_cache(db_engine, results, include_ok=not all_errors)
 
             yield _format_sse("status", {"stage": "skipped", "message": message})
             yield _format_sse(
@@ -576,17 +581,5 @@ def clone_public_topic(
         is_public=cloned_topic.is_public,
         source_count=len(public_sources),
         created_at=cloned_topic.created_at,
-        sources=[
-            SourceRead(
-                id=src.id,  # type: ignore[arg-type]
-                url=src.url,
-                type=src.type,  # type: ignore[arg-type]
-                title=src.title,
-                is_private=False,
-                etag=src.etag,
-                last_modified=src.last_modified,
-                last_fetched_at=src.last_fetched_at,
-            )
-            for src in public_sources
-        ],
+        sources=[to_source_read(src, is_private=False) for src in public_sources],
     )

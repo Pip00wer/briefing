@@ -7,6 +7,11 @@ import {
   listTopics,
   updateTopic,
 } from '../lib/api'
+import {
+  getRefreshableTopics,
+  runSequentialTopicRefresh,
+  type BatchRefreshProgress,
+} from '../lib/batchRefresh'
 import { streamBriefingRefresh } from '../lib/sse'
 import type {
   BriefingCard,
@@ -78,6 +83,8 @@ export function TopicWorkspace({
 
   // SSE streaming state
   const [isStreaming, setIsStreaming] = useState(false)
+  const [isRefreshingAll, setIsRefreshingAll] = useState(false)
+  const [batchProgress, setBatchProgress] = useState<BatchRefreshProgress | null>(null)
   const [statusEvent, setStatusEvent] = useState<SseStatusEvent | null>(null)
   const [sourceEvents, setSourceEvents] = useState<SseSourceDoneEvent[]>([])
   const [streamingCards, setStreamingCards] = useState<BriefingCard[]>([])
@@ -86,6 +93,12 @@ export function TopicWorkspace({
   const streamAbortRef = useRef<AbortController | null>(null)
   const initialTopicIdRef = useRef<number | null>(initialTopicId)
   const pendingNoticeRef = useRef<string | null>(initialNotice)
+  const batchAbortRef = useRef<AbortController | null>(null)
+  const isRefreshingAllRef = useRef(false)
+  const selectedTopicIdRef = useRef<number | null>(selectedTopicId)
+  const loadSeqRef = useRef(0)
+
+  selectedTopicIdRef.current = selectedTopicId
 
   const cancelActiveStream = useCallback(() => {
     if (streamAbortRef.current) {
@@ -93,6 +106,10 @@ export function TopicWorkspace({
       streamAbortRef.current = null
     }
     setIsStreaming(false)
+  }, [])
+
+  const handleCancelRefreshAll = useCallback(() => {
+    batchAbortRef.current?.abort()
   }, [])
 
   const refreshTopicsList = useCallback(async (preferredId?: number) => {
@@ -131,6 +148,7 @@ export function TopicWorkspace({
   }, [refreshTopicsList])
 
   const loadTopicData = useCallback(async (topicId: number) => {
+    const seq = ++loadSeqRef.current
     setLoadingBriefing(true)
     setGlobalError(null)
     try {
@@ -138,34 +156,40 @@ export function TopicWorkspace({
         getTopic(topicId),
         getCurrentBriefing(topicId),
       ])
+      if (loadSeqRef.current !== seq) return
       setTopicDetail(detail)
       setLatestBriefing(current)
       setArchivedBriefing(null)
     } catch (err) {
+      if (loadSeqRef.current !== seq) return
       setGlobalError(err instanceof Error ? err.message : 'Erreur lors du chargement du sujet.')
     } finally {
-      setLoadingBriefing(false)
+      if (loadSeqRef.current === seq) {
+        setLoadingBriefing(false)
+      }
     }
   }, [])
 
   useEffect(() => {
-    cancelActiveStream()
-    setStatusEvent(null)
-    setSourceEvents([])
-    setStreamingCards([])
-    if (
-      pendingNoticeRef.current !== null &&
-      selectedTopicId !== null &&
-      selectedTopicId === initialTopicIdRef.current
-    ) {
-      setNoticeMessage(pendingNoticeRef.current)
-      pendingNoticeRef.current = null
-      initialTopicIdRef.current = null
-      onConsumeInitialSelection?.()
-    } else {
-      setNoticeMessage(null)
+    if (!isRefreshingAllRef.current) {
+      cancelActiveStream()
+      setStatusEvent(null)
+      setSourceEvents([])
+      setStreamingCards([])
+      if (
+        pendingNoticeRef.current !== null &&
+        selectedTopicId !== null &&
+        selectedTopicId === initialTopicIdRef.current
+      ) {
+        setNoticeMessage(pendingNoticeRef.current)
+        pendingNoticeRef.current = null
+        initialTopicIdRef.current = null
+        onConsumeInitialSelection?.()
+      } else {
+        setNoticeMessage(null)
+      }
+      setErrorEvent(null)
     }
-    setErrorEvent(null)
     setIsRenaming(false)
     setConfirmingDelete(false)
     setCopiedPublicUrl(false)
@@ -196,6 +220,7 @@ export function TopicWorkspace({
   useEffect(() => {
     return () => {
       streamAbortRef.current?.abort()
+      batchAbortRef.current?.abort()
     }
   }, [])
 
@@ -250,7 +275,7 @@ export function TopicWorkspace({
   }
 
   const handleDeleteTopic = async () => {
-    if (!topicDetail) return
+    if (!topicDetail || isRefreshingAllRef.current) return
     setGlobalError(null)
     try {
       const deletingId = topicDetail.id
@@ -288,6 +313,7 @@ export function TopicWorkspace({
     if (
       selectedTopicId === null ||
       isStreaming ||
+      isRefreshingAllRef.current ||
       !topicDetail ||
       topicDetail.sources.length === 0
     ) {
@@ -366,6 +392,113 @@ export function TopicWorkspace({
     }
   }
 
+  const handleRefreshAll = async () => {
+    if (loadingTopics || isStreaming || isRefreshingAllRef.current) {
+      return
+    }
+    const queue = getRefreshableTopics(topics)
+    if (queue.length === 0) {
+      return
+    }
+
+    const controller = new AbortController()
+    batchAbortRef.current = controller
+    isRefreshingAllRef.current = true
+
+    setIsRefreshingAll(true)
+    setArchivedBriefing(null)
+    setStatusEvent(null)
+    setSourceEvents([])
+    setStreamingCards([])
+    setNoticeMessage(null)
+    setErrorEvent(null)
+
+    try {
+      const result = await runSequentialTopicRefresh(queue, {
+        signal: controller.signal,
+        onProgress: (progress) => {
+          setBatchProgress(progress)
+        },
+        onTopicStart: () => {
+          setStatusEvent({
+            stage: 'collecting',
+            message: 'Connexion au flux d’actualisation…',
+          })
+          setSourceEvents([])
+          setStreamingCards([])
+        },
+        onStatus: (_topicId, payload) => {
+          setStatusEvent(payload)
+        },
+        onSourceDone: (_topicId, payload) => {
+          setSourceEvents((prev) => [...prev, payload])
+        },
+        onCard: (_topicId, payload) => {
+          setStreamingCards((prev) => {
+            const next = [...prev]
+            next[payload.index] = payload.card
+            return next.filter(Boolean)
+          })
+        },
+        onDone: (topicId, payload) => {
+          if (selectedTopicIdRef.current === topicId) {
+            if (payload.briefing) {
+              setLatestBriefing(payload.briefing)
+            }
+            if (!payload.skipped) {
+              setHistoryRefreshKey((prev) => prev + 1)
+            }
+          }
+        },
+        onTopicFinish: async (topic) => {
+          if (selectedTopicIdRef.current === topic.id) {
+            try {
+              const updatedDetail = await getTopic(topic.id)
+              if (selectedTopicIdRef.current === topic.id) {
+                setTopicDetail(updatedDetail)
+              }
+            } catch {
+              // Non-fatal; topic detail will refresh on next navigation
+            }
+          }
+        },
+      })
+
+      if (result.aborted) {
+        setNoticeMessage(
+          `Actualisation globale annulée (${result.processed}/${result.total} rubrique${result.total > 1 ? 's' : ''} traitée${result.processed > 1 ? 's' : ''}).`,
+        )
+      } else if (result.errorCount > 0) {
+        setErrorEvent({
+          code: 'batch_error',
+          message: `${result.updatedCount} mise(s) à jour, ${result.skippedCount} inchangée(s), ${result.errorCount} erreur(s) : ${result.errors.join(' · ')}`,
+        })
+      } else {
+        setNoticeMessage(
+          `Tout est à jour : ${result.updatedCount} édition${result.updatedCount > 1 ? 's' : ''} publiée${result.updatedCount > 1 ? 's' : ''}, ${result.skippedCount} inchangée${result.skippedCount > 1 ? 's' : ''}.`,
+        )
+      }
+
+      refreshTopicsList().catch(() => {
+        // Ignore background list refresh error
+      })
+    } finally {
+      if (batchAbortRef.current === controller) {
+        batchAbortRef.current = null
+      }
+      isRefreshingAllRef.current = false
+      setIsRefreshingAll(false)
+      setBatchProgress(null)
+      setStatusEvent(null)
+      setSourceEvents([])
+      setStreamingCards([])
+    }
+  }
+
+  const refreshableTopics = getRefreshableTopics(topics)
+  const isAnyRefreshRunning = isStreaming || isRefreshingAll
+  const isViewingBatchTopic =
+    isRefreshingAll && batchProgress !== null && topicDetail?.id === batchProgress.currentTopicId
   const activeBriefing = archivedBriefing ?? latestBriefing
 
   return (
@@ -413,6 +546,47 @@ export function TopicWorkspace({
           <PlusIcon className="h-3.5 w-3.5" />
           <span>Nouveau sujet</span>
         </button>
+
+        <div className="flex items-center gap-2 sm:ml-auto">
+          {isRefreshingAll && batchProgress && (
+            <button
+              type="button"
+              onClick={handleCancelRefreshAll}
+              className="inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium cursor-pointer"
+              style={{
+                borderColor: 'var(--accent)',
+                color: 'var(--accent)',
+                backgroundColor: 'var(--bg-surface)',
+              }}
+            >
+              <span>
+                Annuler ({batchProgress.current}/{batchProgress.total})
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleRefreshAll}
+            disabled={loadingTopics || refreshableTopics.length === 0 || isAnyRefreshRunning}
+            title={
+              refreshableTopics.length === 0
+                ? 'Ajoutez au moins une source à une rubrique avant de tout actualiser'
+                : isAnyRefreshRunning
+                  ? 'Une actualisation est déjà en cours'
+                  : `Actualiser séquentiellement ${refreshableTopics.length} rubrique(s)`
+            }
+            className="inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:opacity-45 cursor-pointer"
+            style={{
+              borderColor: 'var(--border-rule)',
+              backgroundColor: 'var(--bg-surface)',
+              color: 'var(--ink-primary)',
+            }}
+          >
+            <RefreshIcon className="h-3.5 w-3.5" />
+            <span>Tout actualiser</span>
+          </button>
+        </div>
       </nav>
 
       {/* New topic inline form */}
@@ -657,11 +831,13 @@ export function TopicWorkspace({
                 <button
                   type="button"
                   onClick={handleRefreshBriefing}
-                  disabled={loadingBriefing || topicDetail.sources.length === 0}
+                  disabled={loadingBriefing || topicDetail.sources.length === 0 || isRefreshingAll}
                   title={
-                    topicDetail.sources.length === 0
-                      ? 'Ajoutez au moins une source avant d’actualiser'
-                      : 'Actualiser le briefing'
+                    isRefreshingAll
+                      ? 'Actualisation globale en cours'
+                      : topicDetail.sources.length === 0
+                        ? 'Ajoutez au moins une source avant d’actualiser'
+                        : 'Actualiser le briefing'
                   }
                   className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:opacity-45 cursor-pointer"
                   style={{ backgroundColor: 'var(--accent)' }}
@@ -676,7 +852,8 @@ export function TopicWorkspace({
                   <button
                     type="button"
                     onClick={handleDeleteTopic}
-                    className="rounded-lg px-2.5 py-2 text-xs font-medium text-white cursor-pointer"
+                    disabled={isRefreshingAll}
+                    className="rounded-lg px-2.5 py-2 text-xs font-medium text-white disabled:opacity-45 cursor-pointer"
                     style={{ backgroundColor: 'var(--accent)' }}
                   >
                     Confirmer
@@ -694,9 +871,10 @@ export function TopicWorkspace({
                 <button
                   type="button"
                   onClick={() => setConfirmingDelete(true)}
+                  disabled={isRefreshingAll}
                   title="Supprimer ce sujet"
                   aria-label="Supprimer ce sujet"
-                  className="inline-flex items-center rounded-lg border p-2 transition-colors hover:opacity-80 cursor-pointer"
+                  className="inline-flex items-center rounded-lg border p-2 transition-colors hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
                   style={{ borderColor: 'var(--border-rule)', color: 'var(--ink-muted)' }}
                 >
                   <TrashIcon className="h-3.5 w-3.5" />
@@ -708,6 +886,7 @@ export function TopicWorkspace({
           {showSources && (
             <SourcesPanel
               topicId={topicDetail.id}
+              topicName={topicDetail.name}
               sources={topicDetail.sources}
               onSourcesChanged={handleSourcesChanged}
             />
@@ -734,6 +913,8 @@ export function TopicWorkspace({
             sourceEvents={sourceEvents}
             noticeMessage={noticeMessage}
             errorEvent={errorEvent}
+            batchProgress={batchProgress}
+            onCancelBatch={handleCancelRefreshAll}
             onDismissNotice={() => {
               setNoticeMessage(null)
               setErrorEvent(null)
@@ -755,8 +936,8 @@ export function TopicWorkspace({
             <BriefingView
               topicName={topicDetail.name}
               briefing={activeBriefing}
-              streamingCards={streamingCards}
-              isStreaming={isStreaming}
+              streamingCards={isStreaming || isViewingBatchTopic ? streamingCards : []}
+              isStreaming={isStreaming || isViewingBatchTopic}
               isArchived={archivedBriefing !== null}
               onReturnToLatest={() => setArchivedBriefing(null)}
             />

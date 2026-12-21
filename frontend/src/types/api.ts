@@ -41,6 +41,8 @@ export interface SourceRead {
   etag: string | null
   last_modified: string | null
   last_fetched_at: string | null
+  last_error: string | null
+  last_error_at: string | null
 }
 
 export interface PublicSourceRead {
@@ -95,6 +97,31 @@ export interface SourceKeywordAttachPayload {
   lang?: KeywordLang
   label?: string | null
   is_private?: boolean
+}
+
+export interface SourceUpdatePayload {
+  title?: string | null
+  is_private?: boolean
+}
+
+export interface SourceDiscoverPayload {
+  query?: string | null
+  lang?: KeywordLang
+  max_results?: number
+}
+
+export interface DiscoveredSource {
+  url: string
+  title: string
+  type: SourceType
+  description: string | null
+}
+
+export interface SourceDiscoverResponse {
+  query: string
+  grounding_used: boolean
+  notice: string | null
+  suggestions: DiscoveredSource[]
 }
 
 export type RefreshStage = 'collecting' | 'summarizing' | 'skipped'

@@ -53,17 +53,24 @@ engine: Engine = create_db_engine(
 )
 
 
-def _ensure_briefings_seen_urls_column(target_engine: Engine) -> None:
-    """Idempotently add briefings.seen_urls_json on pre-existing SQLite databases."""
+def _ensure_sqlite_columns(
+    target_engine: Engine,
+    table_name: str,
+    columns_ddl: dict[str, str],
+) -> None:
+    """Idempotently add missing columns on pre-existing SQLite databases."""
     if target_engine.dialect.name != "sqlite":
         return
     with target_engine.begin() as connection:
-        columns = {
+        existing = {
             row[1]
-            for row in connection.execute(text("PRAGMA table_info(briefings);")).fetchall()
+            for row in connection.execute(text(f"PRAGMA table_info({table_name});")).fetchall()
         }
-        if "seen_urls_json" not in columns:
-            connection.execute(text("ALTER TABLE briefings ADD COLUMN seen_urls_json TEXT;"))
+        for column_name, column_type in columns_ddl.items():
+            if column_name not in existing:
+                connection.execute(
+                    text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type};")
+                )
 
 
 def init_db(target_engine: Engine | None = None) -> None:
@@ -73,7 +80,12 @@ def init_db(target_engine: Engine | None = None) -> None:
 
     resolved_engine = target_engine or engine
     SQLModel.metadata.create_all(resolved_engine)
-    _ensure_briefings_seen_urls_column(resolved_engine)
+    _ensure_sqlite_columns(resolved_engine, "briefings", {"seen_urls_json": "TEXT"})
+    _ensure_sqlite_columns(
+        resolved_engine,
+        "sources",
+        {"last_error": "TEXT", "last_error_at": "DATETIME"},
+    )
 
 
 def get_engine() -> Engine:

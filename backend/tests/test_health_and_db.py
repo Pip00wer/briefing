@@ -71,3 +71,34 @@ def test_init_db_migrates_existing_briefings_without_seen_urls_column(tmp_path: 
         assert "seen_urls_json" in cols
     finally:
         legacy_engine.dispose()
+
+
+def test_init_db_migrates_existing_sources_without_health_columns(tmp_path: Path) -> None:
+    db_file = tmp_path / "legacy_sources.db"
+    legacy_engine = create_db_engine(f"sqlite:///{db_file}", busy_timeout_ms=5000)
+    try:
+        with legacy_engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE sources (
+                        id INTEGER PRIMARY KEY,
+                        url VARCHAR(2048) NOT NULL UNIQUE,
+                        type VARCHAR(32) NOT NULL,
+                        title VARCHAR(255),
+                        etag VARCHAR(512),
+                        last_modified VARCHAR(255),
+                        last_fetched_at DATETIME
+                    );
+                    """
+                )
+            )
+
+        init_db(legacy_engine)
+        init_db(legacy_engine)  # Idempotent on repeated startup
+
+        cols = {col["name"] for col in inspect(legacy_engine).get_columns("sources")}
+        assert "last_error" in cols
+        assert "last_error_at" in cols
+    finally:
+        legacy_engine.dispose()

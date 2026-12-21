@@ -43,7 +43,7 @@
 | Table | Colonnes | Notes |
 | --- | --- | --- |
 | `topics` | `id`, `name`, `slug` (unique), `is_public` (bool), `created_at` | Sujet de veille ; clonable si `is_public = true`. |
-| `sources` | `id`, `url` (unique), `type` (`rss` \| `github_release`), `title`, `etag`, `last_modified`, `last_fetched_at` | Cache HTTP partagé entre sujets. |
+| `sources` | `id`, `url` (unique), `type` (`rss` \| `github_release`), `title`, `etag`, `last_modified`, `last_fetched_at`, `last_error`, `last_error_at` | Cache HTTP partagé et santé entre sujets. |
 | `topic_sources` | `topic_id` (FK), `source_id` (FK), `is_private` (bool) | Liaison N-N sujet ↔ source. |
 | `briefings` | `id`, `topic_id` (FK), `overview`, `cards_json`, `seen_urls_json`, `reading_time_min`, `created_at` | Éditions stockées (la plus récente = édition en cours, les précédentes = historique). |
 
@@ -60,6 +60,7 @@ backend/
     ├── models.py            # Modèles ORM (topics, sources, topic_sources, briefings)
     ├── schemas.py           # Schémas Pydantic API & BriefingOutput
     ├── services/
+    │   ├── discoverer.py    # Découverte de sources via Gemini + Grounding
     │   ├── fetcher.py       # Détection GitHub, httpx + ETag, feedparser, trafilatura
     │   └── summarizer.py    # SDK google-genai + sortie structurée BriefingOutput
     └── routers/

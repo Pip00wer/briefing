@@ -777,3 +777,325 @@ def test_sse_refresh_deduplicates_across_n_editions_and_uncited_items(
     r4 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
     assert _parse_sse(r4.text)[-1][1]["skipped"] is False
     assert gemini_calls == 3
+
+
+def test_collect_new_items_caps_and_samples_round_robin_preserving_freshness() -> None:
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+
+    # Noisy Google News feed: 30 items, provided intentionally out of chronological order.
+    noisy_items = [
+        _sample_item(
+            url=f"https://gnews.example.com/{i}",
+            title=f"GNews-{i}",
+            published_at=now - timedelta(hours=i),
+        )
+        for i in reversed(range(1, 31))
+    ]
+    # Weekly newsletter: 3 older items (still within 72h max_age) + 1 duplicate with GNews-1.
+    newsletter_items = [
+        _sample_item(
+            url="https://gnews.example.com/1?utm_source=newsletter",
+            title="Duplicate GNews-1",
+            published_at=now - timedelta(hours=1),
+        ),
+        _sample_item(
+            url="https://newsletter.example.com/issue-3",
+            title="Newsletter-Oldest",
+            published_at=now - timedelta(hours=60),
+        ),
+        _sample_item(
+            url="https://newsletter.example.com/issue-1",
+            title="Newsletter-Newest",
+            published_at=now - timedelta(hours=40),
+        ),
+        _sample_item(
+            url="https://newsletter.example.com/issue-2",
+            title="Newsletter-Middle",
+            published_at=now - timedelta(hours=50),
+        ),
+    ]
+
+    results = [
+        fetcher.FetchResult(
+            source_url="https://gnews.example.com/rss",
+            source_type="rss",
+            status="ok",
+            items=noisy_items,
+        ),
+        fetcher.FetchResult(
+            source_url="https://newsletter.example.com/rss",
+            source_type="rss",
+            status="ok",
+            items=newsletter_items,
+        ),
+    ]
+
+    # Default global cap (MAX_PROMPT_ITEMS): newsletter is not drowned by Google News.
+    default_selected = summarizer.collect_new_items(
+        results,
+        max_age=timedelta(hours=72),
+        now=now,
+    )
+    assert len(default_selected) == summarizer.MAX_PROMPT_ITEMS
+    titles = [item.title for item in default_selected]
+    assert "Newsletter-Newest" in titles
+    assert "Newsletter-Middle" in titles
+    assert "Newsletter-Oldest" in titles
+    # Global freshness order preserved: newest GNews items first, then newsletter items.
+    timestamps = [item.published_at for item in default_selected]
+    assert all(ts is not None for ts in timestamps)
+    assert timestamps == sorted(timestamps, reverse=True)  # type: ignore[type-var]
+
+    # Tight cap (max_items=4): picks 2 newest from GNews + 2 newest from Newsletter
+    # (skipping the duplicate GNews-1 on Newsletter without starving it), then sorts newest-first.
+    tight_selected = summarizer.collect_new_items(
+        results,
+        max_age=timedelta(hours=72),
+        now=now,
+        max_items=4,
+    )
+    assert [item.title for item in tight_selected] == [
+        "GNews-1",
+        "GNews-2",
+        "Newsletter-Newest",
+        "Newsletter-Middle",
+    ]
+
+
+def test_sse_refresh_seen_urls_records_only_items_sent_to_gemini(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    topic = client.post("/api/topics", json={"name": "Cap & Seen URLs"}).json()
+    client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://noisy.example.com/rss.xml"},
+    )
+    client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://weekly.example.com/rss.xml"},
+    )
+
+    now = datetime.now(UTC)
+    noisy_items = [
+        _sample_item(
+            url=f"https://noisy.example.com/item-{i}",
+            title=f"Noisy {i}",
+            published_at=now - timedelta(hours=i),
+        )
+        for i in range(1, 6)
+    ]
+    weekly_items = [
+        _sample_item(
+            url=f"https://weekly.example.com/post-{i}",
+            title=f"Weekly {i}",
+            published_at=now - timedelta(hours=20 + i),
+        )
+        for i in range(1, 4)
+    ]
+
+    async def _fake_fetch(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        if "noisy" in target.url:
+            return fetcher.FetchResult(
+                source_url=target.url,
+                source_type="rss",
+                status="ok",
+                items=noisy_items,
+            )
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="ok",
+            items=weekly_items,
+        )
+
+    prompts_seen: list[list[str]] = []
+
+    def _fake_gemini(*, contents: str, **_kw: Any) -> Any:
+        json_block = contents.split("Sources :\n", 1)[1]
+        sent_urls = [entry["url"] for entry in json.loads(json_block)]
+        prompts_seen.append(sent_urls)
+        return SimpleNamespace(text=_sample_output_json(url=sent_urls[0]))
+
+    monkeypatch.setattr(fetcher, "fetch_source", _fake_fetch)
+    monkeypatch.setattr(summarizer, "_resolve_api_key", lambda _k: "fake-key")
+    monkeypatch.setattr(summarizer, "_get_client", lambda _k: _FakeGenAIClient(_fake_gemini))
+
+    # Cap collect_new_items to 4 items total via summarizer.MAX_PROMPT_ITEMS + default arg
+    orig_collect = summarizer.collect_new_items
+    monkeypatch.setattr(
+        summarizer,
+        "collect_new_items",
+        lambda results, **kw: orig_collect(results, **{**kw, "max_items": 4}),
+    )
+
+    # Refresh 1: 4 items selected round-robin (2 noisy + 2 weekly); 4 others dropped.
+    r1 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    done1 = _parse_sse(r1.text)[-1][1]
+    assert done1["skipped"] is False
+    assert len(prompts_seen) == 1
+    assert len(prompts_seen[0]) == 4
+    assert set(prompts_seen[0]) == {
+        "https://noisy.example.com/item-1",
+        "https://noisy.example.com/item-2",
+        "https://weekly.example.com/post-1",
+        "https://weekly.example.com/post-2",
+    }
+
+    db_session.expire_all()
+    b1 = db_session.exec(
+        select(Briefing).where(Briefing.topic_id == topic["id"])
+    ).first()
+    assert b1 is not None
+    assert b1.seen_urls_json is not None
+    assert set(json.loads(b1.seen_urls_json)) == set(prompts_seen[0])
+
+    # Refresh 2 with the exact same feeds: the 4 previously-dropped items are still eligible!
+    r2 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    done2 = _parse_sse(r2.text)[-1][1]
+    assert done2["skipped"] is False
+    assert len(prompts_seen) == 2
+    assert set(prompts_seen[1]) == {
+        "https://noisy.example.com/item-3",
+        "https://noisy.example.com/item-4",
+        "https://noisy.example.com/item-5",
+        "https://weekly.example.com/post-3",
+    }
+
+    # Refresh 3: all 8 items have now been seen -> skipped with zero extra Gemini calls.
+    r3 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    done3 = _parse_sse(r3.text)[-1][1]
+    assert done3["skipped"] is True
+    assert done3["reason"] == "no_new_items"
+    assert len(prompts_seen) == 2
+
+
+def test_summarize_items_enforces_max_prompt_items_directly() -> None:
+    import asyncio
+
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+    items = [
+        _sample_item(
+            url=f"https://example.com/item-{i}",
+            title=f"Item {i}",
+            published_at=now - timedelta(minutes=i),
+        )
+        for i in range(summarizer.MAX_PROMPT_ITEMS + 10)
+    ]
+
+    prompts_seen: list[list[str]] = []
+
+    def _fake_gemini(*, contents: str, **_kw: Any) -> Any:
+        json_block = contents.split("Sources :\n", 1)[1]
+        sent_urls = [entry["url"] for entry in json.loads(json_block)]
+        prompts_seen.append(sent_urls)
+        return SimpleNamespace(text=_sample_output_json(url=sent_urls[0]))
+
+    fake_client = _FakeGenAIClient(_fake_gemini)
+    output = asyncio.run(summarizer.summarize_items("Tech", items, client=fake_client))
+    assert output is not None
+    assert len(prompts_seen) == 1
+    assert len(prompts_seen[0]) == summarizer.MAX_PROMPT_ITEMS
+
+
+def test_sse_refresh_persists_and_clears_source_health_errors(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    topic = client.post("/api/topics", json={"name": "Santé sources"}).json()
+    failing_src = client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://broken.example.com/rss.xml"},
+    ).json()
+    healthy_src = client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://ok.example.com/rss.xml"},
+    ).json()
+
+    err_time_1 = datetime(2026, 12, 21, 9, 0, tzinfo=UTC)
+    err_time_2 = datetime(2026, 12, 21, 10, 0, tzinfo=UTC)
+    ok_time = datetime(2026, 12, 21, 11, 0, tzinfo=UTC)
+
+    # Phase 1: ALL sources fail -> last_error & last_error_at are still persisted for both
+    async def _all_fail(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="error",
+            error=f"Timeout pour {target.url}",
+            fetched_at=err_time_1,
+        )
+
+    monkeypatch.setattr(fetcher, "fetch_source", _all_fail)
+    r_all_fail = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert _parse_sse(r_all_fail.text)[-1][1]["reason"] == "fetch_error"
+
+    detail_after_all_fail = client.get(f"/api/topics/{topic['id']}").json()
+    by_id = {src["id"]: src for src in detail_after_all_fail["sources"]}
+    assert by_id[failing_src["id"]]["last_error"] == "Timeout pour https://broken.example.com/rss.xml"
+    assert by_id[failing_src["id"]]["last_error_at"] is not None
+    assert by_id[healthy_src["id"]]["last_error"] == "Timeout pour https://ok.example.com/rss.xml"
+
+    # Phase 2: healthy_src succeeds with 200 OK while failing_src still errors ->
+    # healthy_src error is cleared, failing_src error is updated.
+    async def _partial_recover(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        if "broken" in target.url:
+            return fetcher.FetchResult(
+                source_url=target.url,
+                source_type="rss",
+                status="error",
+                error="HTTP 502 Bad Gateway",
+                fetched_at=err_time_2,
+            )
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="ok",
+            etag='"ok-etag"',
+            items=[_sample_item(url="https://ok.example.com/post-1")],
+            fetched_at=ok_time,
+        )
+
+    fake_client = _FakeGenAIClient(
+        lambda **_kw: SimpleNamespace(
+            text=_sample_output_json(url="https://ok.example.com/post-1")
+        )
+    )
+    monkeypatch.setattr(fetcher, "fetch_source", _partial_recover)
+    monkeypatch.setattr(summarizer, "_resolve_api_key", lambda _k: "fake-key")
+    monkeypatch.setattr(summarizer, "_get_client", lambda _k: fake_client)
+
+    r_partial = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert _parse_sse(r_partial.text)[-1][1]["skipped"] is False
+
+    detail_after_partial = client.get(f"/api/topics/{topic['id']}").json()
+    by_id = {src["id"]: src for src in detail_after_partial["sources"]}
+    assert by_id[healthy_src["id"]]["last_error"] is None
+    assert by_id[healthy_src["id"]]["last_error_at"] is None
+    assert by_id[healthy_src["id"]]["last_fetched_at"] is not None
+    assert by_id[failing_src["id"]]["last_error"] == "HTTP 502 Bad Gateway"
+    assert by_id[failing_src["id"]]["last_error_at"] is not None
+    assert by_id[failing_src["id"]]["last_fetched_at"] is None
+
+    # Phase 3: failing_src recovers via 304 Not Modified -> error is cleared too
+    async def _all_304(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="not_modified",
+            etag='"recovered-304"',
+            fetched_at=ok_time,
+        )
+
+    monkeypatch.setattr(fetcher, "fetch_source", _all_304)
+    r_304 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert _parse_sse(r_304.text)[-1][1]["reason"] == "not_modified"
+
+    db_session.expire_all()
+    recovered = db_session.get(Source, failing_src["id"])
+    assert recovered is not None
+    assert recovered.last_error is None
+    assert recovered.last_error_at is None
+    assert recovered.last_fetched_at is not None
