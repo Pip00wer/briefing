@@ -115,14 +115,18 @@ def _apply_source_updates(
     *,
     include_ok: bool,
 ) -> None:
-    """Persist HTTP cache headers on Source rows inside an active short session."""
+    """Persist HTTP cache headers and health status on Source rows in a short session."""
     for snap, result in results:
-        if result.status == "error":
-            continue
         if result.status == "ok" and not include_ok:
             continue
         source = session.get(Source, snap.id)
         if source is None:
+            continue
+        if result.status == "error":
+            error_message = (result.error or "Échec de la collecte de la source.").strip()
+            source.last_error = error_message
+            source.last_error_at = result.fetched_at
+            session.add(source)
             continue
         if result.status == "ok":
             source.etag = result.etag
@@ -135,6 +139,8 @@ def _apply_source_updates(
             if result.last_modified is not None:
                 source.last_modified = result.last_modified
         source.last_fetched_at = result.fetched_at
+        source.last_error = None
+        source.last_error_at = None
         session.add(source)
 
 
@@ -328,8 +334,7 @@ async def refresh_topic_briefing(
                 reason = "no_new_items"
                 message = "Aucun nouvel élément détecté — édition en cache conservée."
 
-            if not all_errors:
-                _persist_source_cache(db_engine, results, include_ok=True)
+            _persist_source_cache(db_engine, results, include_ok=not all_errors)
 
             yield _format_sse("status", {"stage": "skipped", "message": message})
             yield _format_sse(

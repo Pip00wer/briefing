@@ -41,6 +41,8 @@ export interface SourceRead {
   etag: string | null
   last_modified: string | null
   last_fetched_at: string | null
+  last_error: string | null
+  last_error_at: string | null
 }
 
 export interface PublicSourceRead {
@@ -90,6 +92,11 @@ export interface SourceKeywordAttachPayload {
   query: string
   lang?: KeywordLang
   label?: string | null
+  is_private?: boolean
+}
+
+export interface SourceUpdatePayload {
+  title?: string | null
   is_private?: boolean
 }
 

@@ -29,11 +29,12 @@ function SourceEventsList({ sourceEvents }: { sourceEvents: SseSourceDoneEvent[]
               : src.error || 'Erreur de collecte'
         return (
           <li key={src.source_id} className="flex items-center justify-between gap-3">
-            <span className="truncate font-mono text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
+            <span className="shrink-0 font-mono text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
               {extractHostname(src.url)}
             </span>
             <span
-              className="shrink-0"
+              title={statusLabel}
+              className="min-w-0 truncate text-right"
               style={{
                 color: src.status === 'error' ? 'var(--accent)' : 'var(--ink-muted)',
               }}
@@ -58,6 +59,7 @@ export function RefreshProgress({
   onCancelBatch,
 }: RefreshProgressProps) {
   const isBatchActive = batchProgress !== null
+  const failedSourceEvents = sourceEvents.filter((src) => src.status === 'error')
 
   if (!isStreaming && !isBatchActive && !noticeMessage && !errorEvent) {
     return null
@@ -157,18 +159,24 @@ export function RefreshProgress({
       )}
 
       {!isBatchActive && !errorEvent && !isStreaming && noticeMessage && (
-        <div className="flex items-center justify-between gap-3">
-          <p className="text-xs sm:text-sm" style={{ color: 'var(--ink-secondary)' }}>
-            {noticeMessage}
-          </p>
-          <button
-            type="button"
-            onClick={onDismissNotice}
-            className="shrink-0 text-xs underline underline-offset-4 cursor-pointer"
-            style={{ color: 'var(--ink-muted)' }}
-          >
-            Masquer
-          </button>
+        <div>
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-xs sm:text-sm" style={{ color: 'var(--ink-secondary)' }}>
+              {noticeMessage}
+            </p>
+            <button
+              type="button"
+              onClick={onDismissNotice}
+              className="shrink-0 text-xs underline underline-offset-4 cursor-pointer"
+              style={{ color: 'var(--ink-muted)' }}
+            >
+              Masquer
+            </button>
+          </div>
+
+          {failedSourceEvents.length > 0 && (
+            <SourceEventsList sourceEvents={failedSourceEvents} />
+          )}
         </div>
       )}
     </section>

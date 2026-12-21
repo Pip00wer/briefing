@@ -10,6 +10,7 @@ from app.schemas import (
     SourceAttach,
     SourceKeywordAttach,
     SourceRead,
+    SourceUpdate,
     TopicCreate,
     TopicDetailRead,
     TopicRead,
@@ -42,6 +43,21 @@ def _get_topic_or_404(session: Session, topic_id: int) -> Topic:
     return topic
 
 
+def _to_source_read(source: Source, *, is_private: bool) -> SourceRead:
+    return SourceRead(
+        id=source.id,  # type: ignore[arg-type]
+        url=source.url,
+        type=source.type,  # type: ignore[arg-type]
+        title=source.title,
+        is_private=is_private,
+        etag=source.etag,
+        last_modified=source.last_modified,
+        last_fetched_at=source.last_fetched_at,
+        last_error=source.last_error,
+        last_error_at=source.last_error_at,
+    )
+
+
 def _get_topic_sources(session: Session, topic_id: int) -> list[SourceRead]:
     stmt = (
         select(Source, TopicSource.is_private)
@@ -50,19 +66,7 @@ def _get_topic_sources(session: Session, topic_id: int) -> list[SourceRead]:
         .order_by(Source.id)
     )
     rows = session.exec(stmt).all()
-    return [
-        SourceRead(
-            id=source.id,  # type: ignore[arg-type]
-            url=source.url,
-            type=source.type,  # type: ignore[arg-type]
-            title=source.title,
-            is_private=is_private,
-            etag=source.etag,
-            last_modified=source.last_modified,
-            last_fetched_at=source.last_fetched_at,
-        )
-        for source, is_private in rows
-    ]
+    return [_to_source_read(source, is_private=is_private) for source, is_private in rows]
 
 
 @router.get("", response_model=list[TopicRead])
@@ -207,16 +211,7 @@ def _attach_source_url(
     session.add(link)
     session.commit()
 
-    return SourceRead(
-        id=source.id,  # type: ignore[arg-type]
-        url=source.url,
-        type=source.type,  # type: ignore[arg-type]
-        title=source.title,
-        is_private=link.is_private,
-        etag=source.etag,
-        last_modified=source.last_modified,
-        last_fetched_at=source.last_fetched_at,
-    )
+    return _to_source_read(source, is_private=link.is_private)
 
 
 @router.post(
@@ -259,6 +254,39 @@ def attach_keyword_source(
         title=effective_label,
         is_private=payload.is_private,
     )
+
+
+@router.patch(
+    "/{topic_id}/sources/{source_id}",
+    response_model=SourceRead,
+)
+def update_source(
+    topic_id: int,
+    source_id: int,
+    payload: SourceUpdate,
+    session: SessionDep,
+) -> SourceRead:
+    """Update an attached source's title and/or privacy flag without detaching it."""
+    _get_topic_or_404(session, topic_id)
+    link = session.get(TopicSource, (topic_id, source_id))
+    if link is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source link not found")
+    source = session.get(Source, source_id)
+    if source is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source not found")
+
+    if "title" in payload.model_fields_set:
+        source.title = payload.title
+    if payload.is_private is not None:
+        link.is_private = payload.is_private
+
+    session.add(source)
+    session.add(link)
+    session.commit()
+    session.refresh(source)
+    session.refresh(link)
+
+    return _to_source_read(source, is_private=link.is_private)
 
 
 @router.delete(

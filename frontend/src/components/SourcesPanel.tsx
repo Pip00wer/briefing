@@ -1,8 +1,8 @@
-import { useState } from 'react'
-import { attachKeywordSource, attachSource, detachSource } from '../lib/api'
+import { useEffect, useState } from 'react'
+import { attachKeywordSource, attachSource, detachSource, updateSource } from '../lib/api'
 import { formatShortDate, sanitizeHttpUrl } from '../lib/security'
 import type { KeywordLang, SourceRead } from '../types/api'
-import { ExternalLinkIcon, TrashIcon } from './Icons'
+import { AlertTriangleIcon, ExternalLinkIcon, LockIcon, PencilIcon, TrashIcon } from './Icons'
 import { SafeExternalLink } from './SafeExternalLink'
 
 type SourceInputMode = 'url' | 'keyword'
@@ -22,7 +22,18 @@ export function SourcesPanel({ topicId, sources, onSourcesChanged }: SourcesPane
   const [isPrivate, setIsPrivate] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [removingId, setRemovingId] = useState<number | null>(null)
+  const [savingId, setSavingId] = useState<number | null>(null)
+  const [editingSourceId, setEditingSourceId] = useState<number | null>(null)
+  const [editTitle, setEditTitle] = useState('')
+  const [editIsPrivate, setEditIsPrivate] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    setEditingSourceId(null)
+    setEditTitle('')
+    setEditIsPrivate(false)
+    setError(null)
+  }, [topicId])
 
   const handleModeChange = (nextMode: SourceInputMode) => {
     setMode(nextMode)
@@ -87,11 +98,58 @@ export function SourcesPanel({ topicId, sources, onSourcesChanged }: SourcesPane
     setRemovingId(sourceId)
     try {
       await detachSource(topicId, sourceId)
+      if (editingSourceId === sourceId) {
+        setEditingSourceId(null)
+      }
       await onSourcesChanged()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Impossible de retirer cette source.')
     } finally {
       setRemovingId(null)
+    }
+  }
+
+  const startEditing = (src: SourceRead) => {
+    setError(null)
+    setEditingSourceId(src.id)
+    setEditTitle(src.title ?? '')
+    setEditIsPrivate(src.is_private)
+  }
+
+  const cancelEditing = () => {
+    setEditingSourceId(null)
+    setEditTitle('')
+    setEditIsPrivate(false)
+  }
+
+  const handleSaveEdit = async (e: React.FormEvent, sourceId: number) => {
+    e.preventDefault()
+    setError(null)
+    setSavingId(sourceId)
+    try {
+      await updateSource(topicId, sourceId, {
+        title: editTitle.trim() || null,
+        is_private: editIsPrivate,
+      })
+      setEditingSourceId(null)
+      await onSourcesChanged()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Impossible de modifier cette source.')
+    } finally {
+      setSavingId(null)
+    }
+  }
+
+  const handleTogglePrivate = async (src: SourceRead) => {
+    setError(null)
+    setSavingId(src.id)
+    try {
+      await updateSource(topicId, src.id, { is_private: !src.is_private })
+      await onSourcesChanged()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Impossible de modifier la visibilité.')
+    } finally {
+      setSavingId(null)
     }
   }
 
@@ -284,70 +342,218 @@ export function SourcesPanel({ topicId, sources, onSourcesChanged }: SourcesPane
         </p>
       ) : (
         <ul className="divide-y" style={{ borderColor: 'var(--border-rule)' }}>
-          {sources.map((src) => (
-            <li
-              key={src.id}
-              className="flex items-center justify-between gap-4 py-3 first:pt-0 last:pb-0"
-              style={{ borderColor: 'var(--border-rule)' }}
-            >
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="truncate text-sm font-medium">
-                    {src.title || src.url}
-                  </span>
-                  <span
-                    className="rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider"
-                    style={{
-                      backgroundColor: 'var(--bg-subtle)',
-                      color: 'var(--ink-muted)',
-                    }}
+          {sources.map((src) => {
+            const isEditing = editingSourceId === src.id
+            const isBusy = removingId === src.id || savingId === src.id
+            const errorDateLabel = src.last_error_at ? formatShortDate(src.last_error_at) : null
+            const errorTooltip = src.last_error
+              ? errorDateLabel
+                ? `${errorDateLabel} — ${src.last_error}`
+                : src.last_error
+              : undefined
+
+            return (
+              <li
+                key={src.id}
+                className="flex flex-col gap-3 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-start sm:justify-between"
+                style={{ borderColor: 'var(--border-rule)' }}
+              >
+                <div className="min-w-0 flex-1">
+                  {isEditing ? (
+                    <form
+                      onSubmit={(e) => handleSaveEdit(e, src.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          cancelEditing()
+                        }
+                      }}
+                      className="space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          autoFocus
+                          maxLength={255}
+                          value={editTitle}
+                          onChange={(e) => setEditTitle(e.target.value)}
+                          placeholder="Nom personnalisé (laisser vide pour l’URL)"
+                          aria-label={`Nom de la source ${src.title || src.url}`}
+                          className="min-w-[200px] flex-1 rounded-lg border px-2.5 py-1.5 text-sm outline-none focus:ring-1"
+                          style={{
+                            borderColor: 'var(--border-rule)',
+                            backgroundColor: 'var(--bg-paper)',
+                            color: 'var(--ink-primary)',
+                          }}
+                        />
+                        <button
+                          type="submit"
+                          disabled={savingId === src.id}
+                          className="rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
+                          style={{ backgroundColor: 'var(--accent)' }}
+                        >
+                          {savingId === src.id ? 'Enregistrement…' : 'Enregistrer'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={cancelEditing}
+                          disabled={savingId === src.id}
+                          className="rounded-lg border px-2.5 py-1.5 text-xs disabled:opacity-50 cursor-pointer"
+                          style={{
+                            borderColor: 'var(--border-rule)',
+                            color: 'var(--ink-muted)',
+                          }}
+                        >
+                          Annuler
+                        </button>
+                      </div>
+
+                      <label
+                        className="inline-flex items-center gap-2 text-xs cursor-pointer"
+                        style={{ color: 'var(--ink-secondary)' }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={editIsPrivate}
+                          onChange={(e) => setEditIsPrivate(e.target.checked)}
+                          className="rounded border"
+                        />
+                        <span>Source privée (masquée sur la page publique partagée)</span>
+                      </label>
+                    </form>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate text-sm font-medium">
+                        {src.title || src.url}
+                      </span>
+                      <span
+                        className="rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider"
+                        style={{
+                          backgroundColor: 'var(--bg-subtle)',
+                          color: 'var(--ink-muted)',
+                        }}
+                      >
+                        {src.type === 'github_release' ? 'GitHub Releases' : 'RSS / Atom'}
+                      </span>
+                      {src.is_private && (
+                        <span
+                          className="rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider"
+                          style={{
+                            backgroundColor: 'var(--accent-soft)',
+                            color: 'var(--accent)',
+                          }}
+                        >
+                          Privée
+                        </span>
+                      )}
+                      {src.last_error && (
+                        <span
+                          title={errorTooltip}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider"
+                          style={{
+                            backgroundColor: 'var(--accent-soft)',
+                            color: 'var(--accent)',
+                          }}
+                        >
+                          <AlertTriangleIcon className="h-3 w-3 shrink-0" />
+                          <span>En échec</span>
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  <div
+                    className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs"
+                    style={{ color: 'var(--ink-muted)' }}
                   >
-                    {src.type === 'github_release' ? 'GitHub Releases' : 'RSS / Atom'}
-                  </span>
-                  {src.is_private && (
-                    <span
-                      className="rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider"
+                    <SafeExternalLink
+                      url={src.url}
+                      className="inline-flex max-w-full items-center gap-1 truncate font-mono text-[11px] underline decoration-[var(--border-rule)] underline-offset-2 hover:text-[var(--accent)]"
+                    >
+                      <span className="truncate">{src.url}</span>
+                      <ExternalLinkIcon className="h-3 w-3 shrink-0" />
+                    </SafeExternalLink>
+                    {src.last_fetched_at && (
+                      <span>Collectée le {formatShortDate(src.last_fetched_at)}</span>
+                    )}
+                  </div>
+
+                  {src.last_error && (
+                    <p
+                      title={errorTooltip}
+                      className="mt-1 text-xs leading-snug"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      Dernière erreur{errorDateLabel ? ` (${errorDateLabel})` : ''} : {src.last_error}
+                    </p>
+                  )}
+                </div>
+
+                {!isEditing && (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleTogglePrivate(src)}
+                      disabled={isBusy}
+                      aria-pressed={src.is_private}
+                      title={
+                        src.is_private
+                          ? 'Source privée — cliquer pour la rendre publique'
+                          : 'Source publique — cliquer pour la marquer privée'
+                      }
+                      aria-label={
+                        src.is_private
+                          ? `Rendre ${src.title || src.url} publique`
+                          : `Marquer ${src.title || src.url} comme privée`
+                      }
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors hover:opacity-80 disabled:opacity-50 cursor-pointer"
                       style={{
-                        backgroundColor: 'var(--accent-soft)',
-                        color: 'var(--accent)',
+                        borderColor: src.is_private ? 'var(--accent)' : 'var(--border-rule)',
+                        backgroundColor: src.is_private ? 'var(--accent-soft)' : 'transparent',
+                        color: src.is_private ? 'var(--accent)' : 'var(--ink-muted)',
                       }}
                     >
-                      Privée
-                    </span>
-                  )}
-                </div>
+                      <LockIcon className="h-3 w-3" />
+                      <span className="hidden sm:inline">
+                        {src.is_private ? 'Privée' : 'Publique'}
+                      </span>
+                    </button>
 
-                <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs" style={{ color: 'var(--ink-muted)' }}>
-                  <SafeExternalLink
-                    url={src.url}
-                    className="inline-flex max-w-full items-center gap-1 truncate font-mono text-[11px] underline decoration-[var(--border-rule)] underline-offset-2 hover:text-[var(--accent)]"
-                  >
-                    <span className="truncate">{src.url}</span>
-                    <ExternalLinkIcon className="h-3 w-3 shrink-0" />
-                  </SafeExternalLink>
-                  {src.last_fetched_at && (
-                    <span>Collectée le {formatShortDate(src.last_fetched_at)}</span>
-                  )}
-                </div>
-              </div>
+                    <button
+                      type="button"
+                      onClick={() => startEditing(src)}
+                      disabled={isBusy}
+                      title="Renommer ou modifier cette source"
+                      aria-label={`Modifier ${src.title || src.url}`}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border px-2.5 py-1 text-xs transition-colors hover:opacity-80 disabled:opacity-50 cursor-pointer"
+                      style={{
+                        borderColor: 'var(--border-rule)',
+                        color: 'var(--ink-muted)',
+                      }}
+                    >
+                      <PencilIcon className="h-3.5 w-3.5" />
+                      <span>Modifier</span>
+                    </button>
 
-              <button
-                type="button"
-                onClick={() => handleDetach(src.id)}
-                disabled={removingId === src.id}
-                title="Retirer cette source"
-                aria-label={`Retirer ${src.title || src.url}`}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border px-2.5 py-1 text-xs transition-colors hover:opacity-80 disabled:opacity-50 cursor-pointer"
-                style={{
-                  borderColor: 'var(--border-rule)',
-                  color: 'var(--ink-muted)',
-                }}
-              >
-                <TrashIcon className="h-3.5 w-3.5" />
-                <span>{removingId === src.id ? 'Retrait…' : 'Retirer'}</span>
-              </button>
-            </li>
-          ))}
+                    <button
+                      type="button"
+                      onClick={() => handleDetach(src.id)}
+                      disabled={isBusy}
+                      title="Retirer cette source"
+                      aria-label={`Retirer ${src.title || src.url}`}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border px-2.5 py-1 text-xs transition-colors hover:opacity-80 disabled:opacity-50 cursor-pointer"
+                      style={{
+                        borderColor: 'var(--border-rule)',
+                        color: 'var(--ink-muted)',
+                      }}
+                    >
+                      <TrashIcon className="h-3.5 w-3.5" />
+                      <span>{removingId === src.id ? 'Retrait…' : 'Retirer'}</span>
+                    </button>
+                  </div>
+                )}
+              </li>
+            )
+          })}
         </ul>
       )}
     </section>

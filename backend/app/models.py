@@ -43,6 +43,8 @@ class Source(SQLModel, table=True):
     etag: str | None = Field(default=None, max_length=512)
     last_modified: str | None = Field(default=None, max_length=255)
     last_fetched_at: datetime | None = Field(default=None)
+    last_error: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    last_error_at: datetime | None = Field(default=None)
 
 
 class TopicSource(SQLModel, table=True):
