@@ -309,8 +309,9 @@ async def refresh_topic_briefing(
                 )
 
         # Strict incremental guard: never call Gemini if all sources are 304 or no new items.
+        ordered_results = [res for _, res in sorted(results, key=lambda pair: pair[0].id)]
         fresh_items = summarizer.collect_new_items(
-            [res for _, res in results],
+            ordered_results,
             known_urls=known_urls,
             max_age=fetcher.DEFAULT_MAX_ITEM_AGE,
         )

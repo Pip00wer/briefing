@@ -777,3 +777,223 @@ def test_sse_refresh_deduplicates_across_n_editions_and_uncited_items(
     r4 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
     assert _parse_sse(r4.text)[-1][1]["skipped"] is False
     assert gemini_calls == 3
+
+
+def test_collect_new_items_caps_and_samples_round_robin_preserving_freshness() -> None:
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+
+    # Noisy Google News feed: 30 items, provided intentionally out of chronological order.
+    noisy_items = [
+        _sample_item(
+            url=f"https://gnews.example.com/{i}",
+            title=f"GNews-{i}",
+            published_at=now - timedelta(hours=i),
+        )
+        for i in reversed(range(1, 31))
+    ]
+    # Weekly newsletter: 3 older items (still within 72h max_age) + 1 duplicate with GNews-1.
+    newsletter_items = [
+        _sample_item(
+            url="https://gnews.example.com/1?utm_source=newsletter",
+            title="Duplicate GNews-1",
+            published_at=now - timedelta(hours=1),
+        ),
+        _sample_item(
+            url="https://newsletter.example.com/issue-3",
+            title="Newsletter-Oldest",
+            published_at=now - timedelta(hours=60),
+        ),
+        _sample_item(
+            url="https://newsletter.example.com/issue-1",
+            title="Newsletter-Newest",
+            published_at=now - timedelta(hours=40),
+        ),
+        _sample_item(
+            url="https://newsletter.example.com/issue-2",
+            title="Newsletter-Middle",
+            published_at=now - timedelta(hours=50),
+        ),
+    ]
+
+    results = [
+        fetcher.FetchResult(
+            source_url="https://gnews.example.com/rss",
+            source_type="rss",
+            status="ok",
+            items=noisy_items,
+        ),
+        fetcher.FetchResult(
+            source_url="https://newsletter.example.com/rss",
+            source_type="rss",
+            status="ok",
+            items=newsletter_items,
+        ),
+    ]
+
+    # Default global cap (MAX_PROMPT_ITEMS): newsletter is not drowned by Google News.
+    default_selected = summarizer.collect_new_items(
+        results,
+        max_age=timedelta(hours=72),
+        now=now,
+    )
+    assert len(default_selected) == summarizer.MAX_PROMPT_ITEMS
+    titles = [item.title for item in default_selected]
+    assert "Newsletter-Newest" in titles
+    assert "Newsletter-Middle" in titles
+    assert "Newsletter-Oldest" in titles
+    # Global freshness order preserved: newest GNews items first, then newsletter items.
+    timestamps = [item.published_at for item in default_selected]
+    assert all(ts is not None for ts in timestamps)
+    assert timestamps == sorted(timestamps, reverse=True)  # type: ignore[type-var]
+
+    # Tight cap (max_items=4): picks 2 newest from GNews + 2 newest from Newsletter
+    # (skipping the duplicate GNews-1 on Newsletter without starving it), then sorts newest-first.
+    tight_selected = summarizer.collect_new_items(
+        results,
+        max_age=timedelta(hours=72),
+        now=now,
+        max_items=4,
+    )
+    assert [item.title for item in tight_selected] == [
+        "GNews-1",
+        "GNews-2",
+        "Newsletter-Newest",
+        "Newsletter-Middle",
+    ]
+
+
+def test_sse_refresh_seen_urls_records_only_items_sent_to_gemini(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    topic = client.post("/api/topics", json={"name": "Cap & Seen URLs"}).json()
+    client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://noisy.example.com/rss.xml"},
+    )
+    client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://weekly.example.com/rss.xml"},
+    )
+
+    now = datetime.now(UTC)
+    noisy_items = [
+        _sample_item(
+            url=f"https://noisy.example.com/item-{i}",
+            title=f"Noisy {i}",
+            published_at=now - timedelta(hours=i),
+        )
+        for i in range(1, 6)
+    ]
+    weekly_items = [
+        _sample_item(
+            url=f"https://weekly.example.com/post-{i}",
+            title=f"Weekly {i}",
+            published_at=now - timedelta(hours=20 + i),
+        )
+        for i in range(1, 4)
+    ]
+
+    async def _fake_fetch(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        if "noisy" in target.url:
+            return fetcher.FetchResult(
+                source_url=target.url,
+                source_type="rss",
+                status="ok",
+                items=noisy_items,
+            )
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="ok",
+            items=weekly_items,
+        )
+
+    prompts_seen: list[list[str]] = []
+
+    def _fake_gemini(*, contents: str, **_kw: Any) -> Any:
+        json_block = contents.split("Sources :\n", 1)[1]
+        sent_urls = [entry["url"] for entry in json.loads(json_block)]
+        prompts_seen.append(sent_urls)
+        return SimpleNamespace(text=_sample_output_json(url=sent_urls[0]))
+
+    monkeypatch.setattr(fetcher, "fetch_source", _fake_fetch)
+    monkeypatch.setattr(summarizer, "_resolve_api_key", lambda _k: "fake-key")
+    monkeypatch.setattr(summarizer, "_get_client", lambda _k: _FakeGenAIClient(_fake_gemini))
+
+    # Cap collect_new_items to 4 items total via summarizer.MAX_PROMPT_ITEMS + default arg
+    orig_collect = summarizer.collect_new_items
+    monkeypatch.setattr(
+        summarizer,
+        "collect_new_items",
+        lambda results, **kw: orig_collect(results, **{**kw, "max_items": 4}),
+    )
+
+    # Refresh 1: 4 items selected round-robin (2 noisy + 2 weekly); 4 others dropped.
+    r1 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    done1 = _parse_sse(r1.text)[-1][1]
+    assert done1["skipped"] is False
+    assert len(prompts_seen) == 1
+    assert len(prompts_seen[0]) == 4
+    assert set(prompts_seen[0]) == {
+        "https://noisy.example.com/item-1",
+        "https://noisy.example.com/item-2",
+        "https://weekly.example.com/post-1",
+        "https://weekly.example.com/post-2",
+    }
+
+    db_session.expire_all()
+    b1 = db_session.exec(
+        select(Briefing).where(Briefing.topic_id == topic["id"])
+    ).first()
+    assert b1 is not None
+    assert b1.seen_urls_json is not None
+    assert set(json.loads(b1.seen_urls_json)) == set(prompts_seen[0])
+
+    # Refresh 2 with the exact same feeds: the 4 previously-dropped items are still eligible!
+    r2 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    done2 = _parse_sse(r2.text)[-1][1]
+    assert done2["skipped"] is False
+    assert len(prompts_seen) == 2
+    assert set(prompts_seen[1]) == {
+        "https://noisy.example.com/item-3",
+        "https://noisy.example.com/item-4",
+        "https://noisy.example.com/item-5",
+        "https://weekly.example.com/post-3",
+    }
+
+    # Refresh 3: all 8 items have now been seen -> skipped with zero extra Gemini calls.
+    r3 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    done3 = _parse_sse(r3.text)[-1][1]
+    assert done3["skipped"] is True
+    assert done3["reason"] == "no_new_items"
+    assert len(prompts_seen) == 2
+
+
+def test_summarize_items_enforces_max_prompt_items_directly() -> None:
+    import asyncio
+
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+    items = [
+        _sample_item(
+            url=f"https://example.com/item-{i}",
+            title=f"Item {i}",
+            published_at=now - timedelta(minutes=i),
+        )
+        for i in range(summarizer.MAX_PROMPT_ITEMS + 10)
+    ]
+
+    prompts_seen: list[list[str]] = []
+
+    def _fake_gemini(*, contents: str, **_kw: Any) -> Any:
+        json_block = contents.split("Sources :\n", 1)[1]
+        sent_urls = [entry["url"] for entry in json.loads(json_block)]
+        prompts_seen.append(sent_urls)
+        return SimpleNamespace(text=_sample_output_json(url=sent_urls[0]))
+
+    fake_client = _FakeGenAIClient(_fake_gemini)
+    output = asyncio.run(summarizer.summarize_items("Tech", items, client=fake_client))
+    assert output is not None
+    assert len(prompts_seen) == 1
+    assert len(prompts_seen[0]) == summarizer.MAX_PROMPT_ITEMS
