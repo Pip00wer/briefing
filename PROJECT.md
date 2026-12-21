@@ -45,7 +45,7 @@
 | `topics` | `id`, `name`, `slug` (unique), `is_public` (bool), `created_at` | Sujet de veille ; clonable si `is_public = true`. |
 | `sources` | `id`, `url` (unique), `type` (`rss` \| `github_release`), `title`, `etag`, `last_modified`, `last_fetched_at` | Cache HTTP partagé entre sujets. |
 | `topic_sources` | `topic_id` (FK), `source_id` (FK), `is_private` (bool) | Liaison N-N sujet ↔ source. |
-| `briefings` | `id`, `topic_id` (FK), `overview`, `cards_json`, `reading_time_min`, `created_at` | Éditions stockées (la plus récente = édition en cours, les précédentes = historique). |
+| `briefings` | `id`, `topic_id` (FK), `overview`, `cards_json`, `seen_urls_json`, `reading_time_min`, `created_at` | Éditions stockées (la plus récente = édition en cours, les précédentes = historique). |
 
 ## 6. Architecture cible du backend
 

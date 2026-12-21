@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,10 +25,13 @@ from app.schemas import (
     PublicTopicBriefingRead,
 )
 from app.services import fetcher, summarizer
+from app.utils import normalize_article_url
 
 router = APIRouter(tags=["briefings"])
 
 _CARDS_ADAPTER = TypeAdapter(list[BriefingCard])
+_URLS_ADAPTER = TypeAdapter(list[str])
+DEFAULT_KNOWN_URLS_EDITIONS = 10
 
 
 @dataclass(frozen=True)
@@ -59,20 +62,51 @@ def _serialize_briefing(row: Briefing) -> BriefingRead:
     )
 
 
-def _get_latest_briefing(session: Session, topic_id: int) -> Briefing | None:
+def _get_recent_briefings(
+    session: Session,
+    topic_id: int,
+    *,
+    limit: int | None = None,
+) -> list[Briefing]:
+    resolved_limit = DEFAULT_KNOWN_URLS_EDITIONS if limit is None else limit
     stmt = (
         select(Briefing)
         .where(Briefing.topic_id == topic_id)
         .order_by(Briefing.created_at.desc(), Briefing.id.desc())
-        .limit(1)
+        .limit(resolved_limit)
     )
-    return session.exec(stmt).first()
+    return list(session.exec(stmt).all())
 
 
-def _extract_known_urls(briefing: BriefingRead | None) -> set[str]:
-    if briefing is None:
-        return set()
-    return {src.url.strip() for card in briefing.cards for src in card.sources}
+def _get_latest_briefing(session: Session, topic_id: int) -> Briefing | None:
+    rows = _get_recent_briefings(session, topic_id, limit=1)
+    return rows[0] if rows else None
+
+
+def _extract_known_urls(briefings: Sequence[Briefing]) -> set[str]:
+    """Collect normalized URLs cited or already evaluated across the last N editions."""
+    known: set[str] = set()
+    for row in briefings:
+        try:
+            cards = _CARDS_ADAPTER.validate_json(row.cards_json)
+        except Exception:
+            cards = []
+        for card in cards:
+            for src in card.sources:
+                normalized = normalize_article_url(src.url)
+                if normalized:
+                    known.add(normalized)
+
+        if row.seen_urls_json:
+            try:
+                seen_urls = _URLS_ADAPTER.validate_json(row.seen_urls_json)
+            except Exception:
+                seen_urls = []
+            for url in seen_urls:
+                normalized = normalize_article_url(url)
+                if normalized:
+                    known.add(normalized)
+    return known
 
 
 def _apply_source_updates(
@@ -121,17 +155,24 @@ def _persist_briefing_and_sources(
     topic_id: int,
     output: BriefingOutput,
     results: list[tuple[_SourceSnapshot, fetcher.FetchResult]],
+    *,
+    seen_urls: Sequence[str] = (),
 ) -> BriefingRead:
     """Open a short write session to save a new Briefing and update source cache headers."""
     cards_json = json.dumps(
         [card.model_dump(mode="json") for card in output.cards],
         ensure_ascii=False,
     )
+    normalized_seen = list(
+        dict.fromkeys(norm for raw in seen_urls if (norm := normalize_article_url(raw)))
+    )
+    seen_urls_json = json.dumps(normalized_seen, ensure_ascii=False)
     with Session(db_engine) as session:
         row = Briefing(
             topic_id=topic_id,
             overview=output.overview,
             cards_json=cards_json,
+            seen_urls_json=seen_urls_json,
             reading_time_min=output.reading_time_min,
         )
         session.add(row)
@@ -191,9 +232,10 @@ async def refresh_topic_briefing(
             )
             for src in source_rows
         ]
-        latest_row = _get_latest_briefing(session, topic_id)
+        recent_rows = _get_recent_briefings(session, topic_id)
+        latest_row = recent_rows[0] if recent_rows else None
         latest_briefing = _serialize_briefing(latest_row) if latest_row is not None else None
-        known_urls = _extract_known_urls(latest_briefing)
+        known_urls = _extract_known_urls(recent_rows)
 
     latest_payload = latest_briefing.model_dump(mode="json") if latest_briefing else None
 
@@ -270,6 +312,7 @@ async def refresh_topic_briefing(
         fresh_items = summarizer.collect_new_items(
             [res for _, res in results],
             known_urls=known_urls,
+            max_age=fetcher.DEFAULT_MAX_ITEM_AGE,
         )
         if not fresh_items:
             all_not_modified = all(res.status == "not_modified" for _, res in results)
@@ -335,7 +378,13 @@ async def refresh_topic_briefing(
             )
             return
 
-        saved = _persist_briefing_and_sources(db_engine, topic_id, output, results)
+        saved = _persist_briefing_and_sources(
+            db_engine,
+            topic_id,
+            output,
+            results,
+            seen_urls=[item.url for item in fresh_items],
+        )
         total_cards = len(saved.cards)
         for idx, card in enumerate(saved.cards):
             yield _format_sse(

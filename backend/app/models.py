@@ -85,5 +85,6 @@ class Briefing(SQLModel, table=True):
     )
     overview: str = Field(sa_column=Column(Text, nullable=False))
     cards_json: str = Field(sa_column=Column(Text, nullable=False))
+    seen_urls_json: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     reading_time_min: int = Field(default=2, ge=1, le=3, nullable=False)
     created_at: datetime = Field(default_factory=utcnow, nullable=False)

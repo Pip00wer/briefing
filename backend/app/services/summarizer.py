@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from google import genai
@@ -16,6 +17,7 @@ from pydantic import ValidationError
 from app.config import get_settings
 from app.schemas import BriefingCard, BriefingOutput, SourceRef
 from app.services.fetcher import MAX_ITEM_CHARS, FetchedItem, FetchResult, truncate_text
+from app.utils import normalize_article_url
 
 MAX_OUTPUT_RETRIES = 1
 
@@ -153,12 +155,26 @@ def clear_client_cache() -> None:
     _client_cache.clear()
 
 
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
 def collect_new_items(
     fetch_results: Sequence[FetchResult],
     *,
     known_urls: AbstractSet[str] = frozenset(),
+    max_age: timedelta | None = None,
+    now: datetime | None = None,
 ) -> list[FetchedItem]:
-    """Return deduplicated items from ok fetch results not already in known_urls."""
+    """Return fresh, deduplicated items from ok fetch results not in known_urls."""
+    normalized_known = {norm for raw in known_urls if (norm := normalize_article_url(raw))}
+    cutoff: datetime | None = None
+    if max_age is not None:
+        reference_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+        cutoff = reference_now - max_age
+
     seen: set[str] = set()
     fresh: list[FetchedItem] = []
 
@@ -166,13 +182,19 @@ def collect_new_items(
         if result.status != "ok":
             continue
         for item in result.items:
-            url = item.url.strip()
-            if not url or url in seen or url in known_urls:
+            url = normalize_article_url(item.url)
+            if not url or url in seen or url in normalized_known:
                 continue
+            if cutoff is not None and item.published_at is not None:
+                if _ensure_utc(item.published_at) < cutoff:
+                    continue
             seen.add(url)
             fresh.append(item)
 
-    return fresh
+    dated = [item for item in fresh if item.published_at is not None]
+    undated = [item for item in fresh if item.published_at is None]
+    dated.sort(key=lambda item: _ensure_utc(item.published_at), reverse=True)  # type: ignore[arg-type]
+    return dated + undated
 
 
 def build_user_prompt(topic_name: str, items: Sequence[FetchedItem]) -> str:
@@ -198,7 +220,16 @@ def build_user_prompt(topic_name: str, items: Sequence[FetchedItem]) -> str:
 
 def _reconcile_output(output: BriefingOutput, items: Sequence[FetchedItem]) -> BriefingOutput:
     """Enforce exact URLs, source types, and FetchedItem.is_paywall -> SourceRef.is_paywalled."""
-    by_url = {item.url.strip(): item for item in items}
+    by_url: dict[str, FetchedItem] = {}
+    for item in items:
+        raw = item.url.strip()
+        if not raw:
+            continue
+        by_url.setdefault(raw, item)
+        canonical = normalize_article_url(raw)
+        if canonical:
+            by_url.setdefault(canonical, item)
+
     reconciled_cards: list[BriefingCard] = []
 
     for card in output.cards:
@@ -206,15 +237,19 @@ def _reconcile_output(output: BriefingOutput, items: Sequence[FetchedItem]) -> B
         seen_urls: set[str] = set()
 
         for src in card.sources:
-            url = src.url.strip()
-            matched = by_url.get(url)
-            if matched is None or url in seen_urls:
+            raw_url = src.url.strip()
+            canonical_src_url = normalize_article_url(raw_url)
+            matched = by_url.get(raw_url) or by_url.get(canonical_src_url)
+            if matched is None:
                 continue
-            seen_urls.add(url)
+            matched_url = normalize_article_url(matched.url) or matched.url.strip()
+            if matched_url in seen_urls:
+                continue
+            seen_urls.add(matched_url)
             reconciled_sources.append(
                 SourceRef(
                     title=src.title.strip() or matched.title,
-                    url=matched.url.strip(),
+                    url=matched_url,
                     is_paywalled=bool(matched.is_paywall),
                     type=matched.source_type,
                 )

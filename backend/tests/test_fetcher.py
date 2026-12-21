@@ -2,6 +2,8 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from unittest.mock import patch
 
 import httpx
@@ -19,13 +21,22 @@ from app.services.fetcher import (
     validate_url_ssrf,
 )
 
-GITHUB_ATOM_FIXTURE = b"""<?xml version="1.0" encoding="UTF-8"?>
+
+def _recent_iso(hours_ago: int = 2) -> str:
+    return (datetime.now(UTC) - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _recent_rfc2822(hours_ago: int = 2) -> str:
+    return format_datetime(datetime.now(UTC) - timedelta(hours=hours_ago), usegmt=True)
+
+
+GITHUB_ATOM_FIXTURE = f"""<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <title>Release notes from fastapi</title>
   <entry>
     <id>tag:github.com,2008:Repository/160919119/0.120.0</id>
     <title>0.120.0</title>
-    <updated>2026-12-18T10:00:00Z</updated>
+    <updated>{_recent_iso(3)}</updated>
     <link rel="alternate" type="text/html"
           href="https://github.com/fastapi/fastapi/releases/tag/0.120.0"/>
     <content type="html">
@@ -33,9 +44,9 @@ GITHUB_ATOM_FIXTURE = b"""<?xml version="1.0" encoding="UTF-8"?>
     </content>
   </entry>
 </feed>
-"""
+""".encode()
 
-RSS_FIXTURE = """<?xml version="1.0" encoding="UTF-8"?>
+RSS_FIXTURE = f"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
   <channel>
     <title>Journal Tech</title>
@@ -44,7 +55,7 @@ RSS_FIXTURE = """<?xml version="1.0" encoding="UTF-8"?>
       <link>https://news.example.com/articles/python-engine</link>
       <guid>article-1</guid>
       <description>Chapô RSS résumant l'annonce majeure du jour.</description>
-      <pubDate>Sat, 19 Dec 2026 08:00:00 GMT</pubDate>
+      <pubDate>{_recent_rfc2822(2)}</pubDate>
     </item>
   </channel>
 </rss>
@@ -368,7 +379,7 @@ def test_complete_newsletter_in_rss_skips_article_fetch() -> None:
 
 
 def test_google_news_rss_skips_wrapper_scrape_and_uses_feed_metadata() -> None:
-    google_news_rss = """<?xml version="1.0" encoding="UTF-8"?>
+    google_news_rss = f"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
   <channel>
     <title>"FastAPI" - Google Actualités</title>
@@ -376,7 +387,7 @@ def test_google_news_rss_skips_wrapper_scrape_and_uses_feed_metadata() -> None:
       <title>FastAPI dépasse les attentes en 2026 - Journal du Net</title>
       <link>https://news.google.com/rss/articles/CBMiTestWrapper123?oc=5</link>
       <guid isPermaLink="false">CBMiTestWrapper123</guid>
-      <pubDate>Mon, 21 Dec 2026 09:00:00 GMT</pubDate>
+      <pubDate>{_recent_rfc2822(1)}</pubDate>
       <description>
         &lt;p&gt;Une adoption massive dans les architectures Python modernes.&lt;/p&gt;
       </description>
@@ -573,5 +584,78 @@ def test_trafilatura_failure_and_short_content_do_not_trigger_false_paywall() ->
 
         assert overlay_item.is_paywall is True
         assert "Chapô ouvert du flux RSS." in overlay_item.content
+
+    asyncio.run(run())
+
+
+def test_fetch_source_sorts_by_published_at_filters_stale_and_strips_tracking() -> None:
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+    rss_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Flux Désordonné</title>
+    <item>
+      <title>Article trop ancien</title>
+      <link>https://news.example.com/articles/stale</link>
+      <pubDate>{format_datetime(now - timedelta(days=10), usegmt=True)}</pubDate>
+      <description>Archive trop vieille.</description>
+    </item>
+    <item>
+      <title>Article sans date</title>
+      <link>https://news.example.com/articles/undated?utm_source=rss</link>
+      <description>Entrée sans date conservée en fallback.</description>
+    </item>
+    <item>
+      <title>Article moins récent</title>
+      <link>https://news.example.com/articles/older?utm_medium=social&amp;id=2</link>
+      <pubDate>{format_datetime(now - timedelta(days=2), usegmt=True)}</pubDate>
+      <description>Publié il y a 2 jours.</description>
+    </item>
+    <item>
+      <title>Article le plus récent</title>
+      <link>https://news.example.com/articles/newest?fbclid=track123</link>
+      <pubDate>{format_datetime(now - timedelta(hours=3), usegmt=True)}</pubDate>
+      <description>Publié il y a 3 heures.</description>
+    </item>
+    <item>
+      <title>Doublon tracking du plus récent</title>
+      <link>https://news.example.com/articles/newest?utm_source=newsletter</link>
+      <pubDate>{format_datetime(now - timedelta(hours=3), usegmt=True)}</pubDate>
+      <description>Doublon qui ne doit pas passer.</description>
+    </item>
+  </channel>
+</rss>
+""".encode()
+
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if str(request.url).endswith("/rss.xml"):
+            return httpx.Response(200, content=rss_payload)
+        return httpx.Response(404)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            result = await fetch_source(
+                "https://news.example.com/rss.xml",
+                client=client,
+                max_age=timedelta(days=7),
+                now=now,
+                fetch_articles=False,
+                resolver=_public_dns,
+            )
+
+        assert result.status == "ok"
+        assert [item.title for item in result.items] == [
+            "Article le plus récent",
+            "Article moins récent",
+            "Article sans date",
+        ]
+        assert [item.url for item in result.items] == [
+            "https://news.example.com/articles/newest",
+            "https://news.example.com/articles/older?id=2",
+            "https://news.example.com/articles/undated",
+        ]
 
     asyncio.run(run())

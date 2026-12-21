@@ -50,7 +50,7 @@ Ce document recense les chantiers prioritaires identifiés suite à l'audit du d
 
 **Objectif :** Améliorer la pertinence quotidienne des éditions, limiter la consommation de tokens et rendre la gestion des flux transparente.
 
-- [ ] **Déduplication inter-éditions réelle & filtre de fraîcheur** — *Complexité : Faible à Moyenne (1,5 à 3 h)*
+- [x] **Déduplication inter-éditions réelle & filtre de fraîcheur** — *Complexité : Faible à Moyenne (1,5 à 3 h)*
   - **Objectif :** Éviter de renvoyer à Gemini les items non cités dans la dernière édition en construisant `known_urls` sur les *N* dernières éditions (ou un cache dédié par sujet), normaliser les URLs (suppression des paramètres `utm_*`, `fbclid`, etc.), trier les entrées par `published_at` décroissant et filtrer les articles trop anciens (ex. > 72 h / 7 j avec fallback si la date est absente).
   - **Fichiers :** [`backend/app/routers/briefings.py`](../backend/app/routers/briefings.py), [`backend/app/services/fetcher.py`](../backend/app/services/fetcher.py), [`backend/app/utils.py`](../backend/app/utils.py), [`backend/app/models.py`](../backend/app/models.py)
 - [ ] **Plafonnement/équilibrage du prompt Gemini & bouton « Tout actualiser »** — *Complexité : Faible à Moyenne (2 à 3 h)*

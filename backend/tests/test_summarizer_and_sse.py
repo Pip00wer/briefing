@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -72,12 +72,16 @@ def _sample_item(
     content: str = "Contenu détaillé de l'article.",
     source_type: str = "rss",
     is_paywall: bool = False,
+    published_at: datetime | None = ...,  # type: ignore[assignment]
 ) -> fetcher.FetchedItem:
+    resolved_published = (
+        datetime.now(UTC) - timedelta(hours=1) if published_at is ... else published_at
+    )
     return fetcher.FetchedItem(
         url=url,
         title=title,
         content=content,
-        published_at=datetime(2026, 12, 20, 9, 0, tzinfo=UTC),
+        published_at=resolved_published,
         source_type=source_type,  # type: ignore[arg-type]
         is_paywall=is_paywall,
         external_id=url,
@@ -622,3 +626,154 @@ def test_summarizer_sets_thinking_budget_default_and_respects_config(
     finally:
         monkeypatch.delenv("GEMINI_THINKING_BUDGET", raising=False)
         get_settings.cache_clear()
+
+
+def test_collect_new_items_normalizes_urls_filters_stale_and_sorts_newest_first() -> None:
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+    results = [
+        fetcher.FetchResult(
+            source_url="https://feed1.example.com/rss.xml",
+            source_type="rss",
+            status="ok",
+            items=[
+                _sample_item(
+                    url="https://example.com/already-seen?utm_source=feed1",
+                    published_at=now - timedelta(hours=2),
+                ),
+                _sample_item(
+                    url="https://example.com/too-old",
+                    published_at=now - timedelta(days=5),
+                ),
+                _sample_item(
+                    url="https://example.com/older-fresh?id=1&utm_campaign=fall",
+                    title="Moins récent",
+                    published_at=now - timedelta(hours=20),
+                ),
+                _sample_item(
+                    url="https://example.com/undated",
+                    title="Sans date",
+                    published_at=None,
+                ),
+            ],
+        ),
+        fetcher.FetchResult(
+            source_url="https://feed2.example.com/rss.xml",
+            source_type="rss",
+            status="ok",
+            items=[
+                _sample_item(
+                    url="https://example.com/older-fresh?id=1&fbclid=dup999",
+                    title="Doublon inter-flux",
+                    published_at=now - timedelta(hours=10),
+                ),
+                _sample_item(
+                    url="https://example.com/newest",
+                    title="Tout frais",
+                    published_at=now - timedelta(minutes=30),
+                ),
+            ],
+        ),
+    ]
+
+    fresh = summarizer.collect_new_items(
+        results,
+        known_urls={"https://example.com/already-seen?fbclid=old"},
+        max_age=timedelta(hours=72),
+        now=now,
+    )
+    assert [item.title for item in fresh] == ["Tout frais", "Moins récent", "Sans date"]
+
+
+def test_reconcile_output_matches_canonical_url_despite_tracking_params() -> None:
+    import asyncio
+
+    item = _sample_item(url="https://example.com/story?id=10")
+    gemini_json = _sample_output_json(url="https://example.com/story?id=10&utm_source=llm")
+    fake_client = _FakeGenAIClient(lambda **_kw: SimpleNamespace(text=gemini_json))
+
+    output = asyncio.run(summarizer.summarize_items("Tech", [item], client=fake_client))
+    assert output is not None
+    assert output.cards[0].sources[0].url == "https://example.com/story?id=10"
+
+
+def test_sse_refresh_deduplicates_across_n_editions_and_uncited_items(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.routers import briefings as briefings_router
+
+    topic = client.post("/api/topics", json={"name": "Dédup N Éditions"}).json()
+    client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://example.com/feed.xml"},
+    )
+
+    now = datetime.now(UTC)
+    cited_1 = _sample_item(
+        url="https://example.com/cited-1?utm_source=rss",
+        title="Article cité édition 1",
+        published_at=now - timedelta(hours=5),
+    )
+    uncited_1 = _sample_item(
+        url="https://example.com/uncited-1?utm_medium=email",
+        title="Article ignoré par Gemini",
+        published_at=now - timedelta(hours=6),
+    )
+    cited_2 = _sample_item(
+        url="https://example.com/cited-2",
+        title="Article cité édition 2",
+        published_at=now - timedelta(hours=1),
+    )
+
+    current_batch: list[fetcher.FetchedItem] = [cited_1, uncited_1]
+    gemini_calls = 0
+
+    async def _fake_fetch(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="ok",
+            items=current_batch,
+        )
+
+    def _fake_gemini(*, contents: str, **_kw: Any) -> Any:
+        nonlocal gemini_calls
+        gemini_calls += 1
+        if "cited-2" in contents:
+            return SimpleNamespace(text=_sample_output_json(url="https://example.com/cited-2"))
+        return SimpleNamespace(text=_sample_output_json(url="https://example.com/cited-1"))
+
+    monkeypatch.setattr(fetcher, "fetch_source", _fake_fetch)
+    monkeypatch.setattr(summarizer, "_resolve_api_key", lambda _k: "fake-key")
+    monkeypatch.setattr(summarizer, "_get_client", lambda _k: _FakeGenAIClient(_fake_gemini))
+
+    # Refresh 1: Gemini receives cited_1 and uncited_1, cites only cited_1.
+    r1 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert _parse_sse(r1.text)[-1][1]["skipped"] is False
+    assert gemini_calls == 1
+
+    # Refresh 2: feed returns cited_2 + old items -> Gemini receives only cited_2.
+    current_batch = [cited_2, cited_1, uncited_1]
+    r2 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert _parse_sse(r2.text)[-1][1]["skipped"] is False
+    assert gemini_calls == 2
+
+    # Refresh 3: feed returns cited_1 (from N-2) with fbclid + uncited_1 + cited_2 -> skipped!
+    current_batch = [
+        _sample_item(url="https://example.com/cited-1?fbclid=new_click", published_at=now),
+        _sample_item(url="https://example.com/uncited-1?fbclid=another", published_at=now),
+        cited_2,
+    ]
+    r3 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    done3 = _parse_sse(r3.text)[-1][1]
+    assert done3["skipped"] is True
+    assert done3["reason"] == "no_new_items"
+    assert gemini_calls == 2
+
+    # Confirm lookback window limit (N editions): with limit=1, edition 1 URLs fall out.
+    monkeypatch.setattr(briefings_router, "DEFAULT_KNOWN_URLS_EDITIONS", 1)
+    current_batch = [_sample_item(url="https://example.com/cited-1", published_at=now)]
+    r4 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert _parse_sse(r4.text)[-1][1]["skipped"] is False
+    assert gemini_calls == 3

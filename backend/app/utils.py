@@ -3,7 +3,7 @@
 import re
 import unicodedata
 from typing import Literal
-from urllib.parse import quote_plus, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse, urlunparse
 
 SourceType = Literal["rss", "github_release"]
 KeywordLang = Literal["fr", "en"]
@@ -12,6 +12,76 @@ _GOOGLE_NEWS_LOCALE_PARAMS: dict[str, str] = {
     "fr": "hl=fr&gl=FR&ceid=FR:fr",
     "en": "hl=en-US&gl=US&ceid=US:en",
 }
+
+_TRACKING_QUERY_PREFIXES = ("utm_",)
+_TRACKING_QUERY_PARAMS = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "dclid",
+        "gbraid",
+        "wbraid",
+        "msclkid",
+        "yclid",
+        "twclid",
+        "ttclid",
+        "mc_cid",
+        "mc_eid",
+        "igshid",
+        "igsh",
+        "mkt_tok",
+        "_hsenc",
+        "_hsmi",
+        "hsctatracking",
+        "vero_id",
+        "oly_enc_id",
+        "oly_anon_id",
+        "guccounter",
+        "guce_referrer",
+        "guce_referrer_sig",
+        "ref_src",
+        "ref_url",
+    }
+)
+
+
+def _is_tracking_query_param(name: str) -> bool:
+    lowered = name.strip().lower()
+    return lowered.startswith(_TRACKING_QUERY_PREFIXES) or lowered in _TRACKING_QUERY_PARAMS
+
+
+def normalize_article_url(raw_url: str) -> str:
+    """Canonicalize an article URL by stripping fragments and tracking parameters."""
+    candidate = raw_url.strip()
+    if not candidate:
+        return ""
+
+    parsed = urlparse(candidate)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        return candidate
+
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        return candidate
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+
+    port = parsed.port
+    if port is not None and not (
+        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    ):
+        netloc = f"{host_part}:{port}"
+    else:
+        netloc = host_part
+
+    filtered_query = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if not _is_tracking_query_param(key)
+    ]
+    query = urlencode(filtered_query, doseq=True)
+
+    return urlunparse((scheme, netloc, parsed.path, parsed.params, query, ""))
 
 _GITHUB_HOSTS = {"github.com", "www.github.com"}
 _GITHUB_REPO_RE = re.compile(

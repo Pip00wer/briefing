@@ -1,10 +1,12 @@
 """Tests for /health endpoint and SQLite WAL schema initialization."""
 
+from pathlib import Path
+
 from fastapi.testclient import TestClient
-from sqlalchemy import inspect
+from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
 
-from app.database import get_sqlite_pragmas
+from app.database import create_db_engine, get_sqlite_pragmas, init_db
 
 
 def test_healthcheck_reports_wal_and_pragmas(client: TestClient) -> None:
@@ -27,3 +29,45 @@ def test_database_initializes_exactly_four_tables(test_engine: Engine) -> None:
 
     tables = set(inspect(test_engine).get_table_names())
     assert tables == {"topics", "sources", "topic_sources", "briefings"}
+
+
+def test_init_db_migrates_existing_briefings_without_seen_urls_column(tmp_path: Path) -> None:
+    db_file = tmp_path / "legacy.db"
+    legacy_engine = create_db_engine(f"sqlite:///{db_file}", busy_timeout_ms=5000)
+    try:
+        with legacy_engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE topics (
+                        id INTEGER PRIMARY KEY,
+                        name VARCHAR(120) NOT NULL,
+                        slug VARCHAR(140) NOT NULL UNIQUE,
+                        is_public BOOLEAN NOT NULL DEFAULT 0,
+                        created_at DATETIME NOT NULL
+                    );
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE briefings (
+                        id INTEGER PRIMARY KEY,
+                        topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+                        overview TEXT NOT NULL,
+                        cards_json TEXT NOT NULL,
+                        reading_time_min INTEGER NOT NULL DEFAULT 2,
+                        created_at DATETIME NOT NULL
+                    );
+                    """
+                )
+            )
+
+        init_db(legacy_engine)
+        init_db(legacy_engine)  # Idempotent on repeated startup
+
+        cols = {col["name"] for col in inspect(legacy_engine).get_columns("briefings")}
+        assert "seen_urls_json" in cols
+    finally:
+        legacy_engine.dispose()
