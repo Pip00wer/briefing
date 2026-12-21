@@ -172,13 +172,14 @@ BASIC_AUTH_HASH='$2a$14$...'
 | `CORS_ORIGINS` | Origines autorisées, séparées par des virgules | — |
 | `GEMINI_API_KEY` | Clé API Gemini (requise pour la synthèse) | — |
 | `GEMINI_MODEL` | Modèle Gemini | `gemini-2.5-flash` |
+| `GEMINI_FALLBACK_MODEL` | Modèle Gemini de repli optionnel en cas de `503` / `429` | — |
 | `GEMINI_THINKING_BUDGET` | Budget de tokens de réflexion (`0` = désactivé ou `MINIMAL` sur Gemini 3+, `-1` = auto, vide = défaut SDK) | `0` |
 | `BASIC_AUTH_USER` | Identifiant HTTP Basic pour Caddy (hors `localhost`) | `admin` |
 | `BASIC_AUTH_HASH` | Hash bcrypt généré par `caddy hash-password`, entre guillemets simples (`'$2a$14$...'`) | — |
 
 ### Backend local (`backend/.env`)
 
-Mêmes clés principales (`APP_ENV`, `DATABASE_URL`, `CORS_ORIGINS`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_THINKING_BUDGET`) avec des valeurs adaptées au développement.
+Mêmes clés principales (`APP_ENV`, `DATABASE_URL`, `CORS_ORIGINS`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL`, `GEMINI_THINKING_BUDGET`) avec des valeurs adaptées au développement.
 
 > Ne jamais committer `.env` ni le fichier `.db` : ils sont déjà ignorés par Git.
 

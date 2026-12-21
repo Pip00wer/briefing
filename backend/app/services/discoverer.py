@@ -244,6 +244,8 @@ async def _call_gemini(
     prompt: str,
     config: types.GenerateContentConfig,
     api_key: str | None,
+    fallback_model: str | None,
+    thinking_budget: int | None,
     allow_grounding_fallback: bool,
 ) -> Any:
     """Invoke Gemini generate_content and map errors cleanly without leaking secrets."""
@@ -258,6 +260,8 @@ async def _call_gemini(
         contents=prompt,
         config=config,
         api_key=api_key,
+        fallback_model=fallback_model,
+        thinking_budget=thinking_budget,
         on_before_map_error=_check_grounding_error,
     )
 
@@ -324,6 +328,8 @@ async def discover_sources(
             prompt=prompt,
             config=grounded_config,
             api_key=resolved_key,
+            fallback_model=settings.gemini_fallback_model,
+            thinking_budget=settings.gemini_thinking_budget,
             allow_grounding_fallback=True,
         )
         candidates_attr = getattr(response, "candidates", None)
@@ -356,6 +362,8 @@ async def discover_sources(
             prompt=prompt,
             config=fallback_config,
             api_key=resolved_key,
+            fallback_model=settings.gemini_fallback_model,
+            thinking_budget=settings.gemini_thinking_budget,
             allow_grounding_fallback=False,
         )
 

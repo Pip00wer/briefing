@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Callable, Sequence
@@ -21,6 +22,7 @@ from app.utils import normalize_article_url
 
 MAX_OUTPUT_RETRIES = 1
 MAX_PROMPT_ITEMS = 25
+TRANSIENT_RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0)
 
 _API_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
 _KEY_PARAM_PATTERN = re.compile(r"(key=)[^&\s\"']+", re.IGNORECASE)
@@ -137,6 +139,42 @@ def _is_invalid_argument_error(exc: Exception) -> bool:
     return "INVALID_ARGUMENT" in str(exc).upper()
 
 
+def _is_transient_error(exc: Exception) -> bool:
+    """Detect temporary Gemini capacity or upstream errors safe to retry."""
+    if _is_auth_error(exc):
+        return False
+    if getattr(exc, "code", None) in {500, 502, 503, 504}:
+        return True
+    if str(getattr(exc, "status", "")).upper() in {"UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED"}:
+        return True
+    msg = str(exc).upper()
+    return any(
+        token in msg
+        for token in (
+            "503 UNAVAILABLE",
+            "500 INTERNAL",
+            "502 BAD GATEWAY",
+            "504 DEADLINE_EXCEEDED",
+            "HIGH DEMAND",
+            "UNAVAILABLE",
+        )
+    )
+
+
+def _should_try_fallback_model(exc: Exception) -> bool:
+    """Return True when failing over to a backup model may recover the request."""
+    if _is_auth_error(exc):
+        return False
+    if _is_transient_error(exc):
+        return True
+    if getattr(exc, "code", None) in {404, 429}:
+        return True
+    if str(getattr(exc, "status", "")).upper() in {"NOT_FOUND", "RESOURCE_EXHAUSTED"}:
+        return True
+    msg = str(exc).upper()
+    return any(token in msg for token in ("429", "RESOURCE_EXHAUSTED", "404 NOT_FOUND"))
+
+
 def build_thinking_config(
     model: str,
     thinking_budget: int | None,
@@ -162,6 +200,11 @@ def _raise_mapped_gemini_error(exc: Exception, api_key: str | None) -> None:
     if _is_auth_error(exc):
         raise SummarizerAuthError("Clé GEMINI_API_KEY invalide ou non autorisée.") from None
     safe_detail = _sanitize_error_message(str(exc), api_key)
+    if getattr(exc, "code", None) == 503 or "UNAVAILABLE" in safe_detail.upper():
+        raise SummarizerAPIError(
+            "Gemini est temporairement surchargé (503 UNAVAILABLE). "
+            "Réessaie dans quelques instants."
+        ) from None
     if isinstance(exc, genai_errors.APIError):
         raise SummarizerAPIError(
             f"Erreur lors de l'appel à Gemini ({safe_detail or 'erreur inconnue'})."
@@ -178,37 +221,60 @@ async def generate_content_safe(
     contents: str,
     config: types.GenerateContentConfig,
     api_key: str | None,
+    fallback_model: str | None = None,
+    thinking_budget: int | None = None,
     on_before_map_error: Callable[[Exception], None] | None = None,
 ) -> Any:
-    """Invoke Gemini generate_content with clean error mapping and thinking_config fallback."""
-    try:
-        return await active_client.aio.models.generate_content(
-            model=model,
-            contents=contents,
-            config=config,
+    """Invoke Gemini generate_content with retries, 400 fallback, and optional backup model."""
+    candidate_models = [model]
+    cleaned_fallback = (fallback_model or "").strip()
+    if cleaned_fallback and cleaned_fallback != model:
+        candidate_models.append(cleaned_fallback)
+
+    for model_idx, candidate_model in enumerate(candidate_models):
+        candidate_config = (
+            config
+            if model_idx == 0
+            else config.model_copy(
+                update={"thinking_config": build_thinking_config(candidate_model, thinking_budget)}
+            )
         )
-    except Exception as exc:
-        if _is_auth_error(exc):
-            raise SummarizerAuthError("Clé GEMINI_API_KEY invalide ou non autorisée.") from None
-        if on_before_map_error is not None:
-            on_before_map_error(exc)
-        if config.thinking_config is not None and _is_invalid_argument_error(exc):
-            fallback_config = config.model_copy(update={"thinking_config": None})
+        transient_attempt = 0
+        used_thinking_fallback = False
+
+        while True:
             try:
                 return await active_client.aio.models.generate_content(
-                    model=model,
+                    model=candidate_model,
                     contents=contents,
-                    config=fallback_config,
+                    config=candidate_config,
                 )
-            except Exception as retry_exc:
-                if _is_auth_error(retry_exc):
+            except Exception as exc:
+                if _is_auth_error(exc):
                     raise SummarizerAuthError(
                         "Clé GEMINI_API_KEY invalide ou non autorisée."
                     ) from None
                 if on_before_map_error is not None:
-                    on_before_map_error(retry_exc)
-                _raise_mapped_gemini_error(retry_exc, api_key)
-        _raise_mapped_gemini_error(exc, api_key)
+                    on_before_map_error(exc)
+                if (
+                    candidate_config.thinking_config is not None
+                    and not used_thinking_fallback
+                    and _is_invalid_argument_error(exc)
+                ):
+                    used_thinking_fallback = True
+                    candidate_config = candidate_config.model_copy(
+                        update={"thinking_config": None}
+                    )
+                    continue
+                if _is_transient_error(exc) and transient_attempt < len(TRANSIENT_RETRY_DELAYS):
+                    delay = TRANSIENT_RETRY_DELAYS[transient_attempt]
+                    transient_attempt += 1
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+                if model_idx + 1 < len(candidate_models) and _should_try_fallback_model(exc):
+                    break
+                _raise_mapped_gemini_error(exc, api_key)
 
 
 def _resolve_api_key(api_key: str | None) -> str:
@@ -474,6 +540,8 @@ async def summarize_items(
             contents=prompt,
             config=config,
             api_key=resolved_key,
+            fallback_model=settings.gemini_fallback_model,
+            thinking_budget=settings.gemini_thinking_budget,
         )
 
         try:
