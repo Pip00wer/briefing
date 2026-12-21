@@ -320,6 +320,7 @@ async def discover_sources(
 
     grounding_used = True
     notice: str | None = None
+    needs_ungrounded_retry = False
 
     try:
         response = await _call_gemini(
@@ -345,10 +346,22 @@ async def discover_sources(
             )
     except _GroundingUnavailableError:
         grounding_used = False
+        needs_ungrounded_retry = True
         notice = (
             "La recherche web en direct (Grounding) est indisponible ; "
             "suggestions générées sans recherche web. Vérifiez les flux avant utilisation."
         )
+    except summarizer.SummarizerAPIError as exc:
+        if exc.code != "rate_limited":
+            raise
+        grounding_used = False
+        needs_ungrounded_retry = True
+        notice = (
+            "La recherche web en direct (Grounding) a atteint son quota ; "
+            "suggestions générées sans recherche web. Vérifiez les flux avant utilisation."
+        )
+
+    if needs_ungrounded_retry:
         fallback_config = types.GenerateContentConfig(
             system_instruction=_DISCOVERY_SYSTEM_INSTRUCTION,
             response_mime_type="application/json",

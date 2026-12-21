@@ -37,6 +37,8 @@ export type StreamTopicFn = (
 export interface RunSequentialTopicRefreshOptions {
   signal?: AbortSignal
   streamTopic?: StreamTopicFn
+  /** Delay between topics that actually triggered AI synthesis to avoid RPM spikes. */
+  interTopicDelayMs?: number
   onProgress?: (progress: BatchRefreshProgress) => void
   onTopicStart?: (topic: TopicRead, index: number, total: number) => void
   onStatus?: (topicId: number, payload: SseStatusEvent) => void
@@ -45,6 +47,28 @@ export interface RunSequentialTopicRefreshOptions {
   onDone?: (topicId: number, payload: SseDoneEvent) => void
   onError?: (topicId: number, payload: SseErrorEvent) => void
   onTopicFinish?: (topic: TopicRead) => void | Promise<void>
+}
+
+export const DEFAULT_INTER_TOPIC_DELAY_MS = 1500
+
+function waitWithAbort(delayMs: number, signal?: AbortSignal): Promise<boolean> {
+  if (delayMs <= 0) {
+    return Promise.resolve(!signal?.aborted)
+  }
+  if (signal?.aborted) {
+    return Promise.resolve(false)
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, delayMs)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 export function getRefreshableTopics(topics: TopicRead[]): TopicRead[] {
@@ -57,6 +81,7 @@ export async function runSequentialTopicRefresh(
 ): Promise<BatchRefreshResult> {
   const queue = getRefreshableTopics(topics)
   const streamTopic = options.streamTopic ?? streamBriefingRefresh
+  const interTopicDelayMs = options.interTopicDelayMs ?? DEFAULT_INTER_TOPIC_DELAY_MS
   const { signal } = options
 
   let processed = 0
@@ -133,6 +158,15 @@ export async function runSequentialTopicRefresh(
     }
 
     await options.onTopicFinish?.(topic)
+
+    const ranSynthesis = !topicHadError && topicDoneReceived && !topicSkipped
+    if (ranSynthesis && i + 1 < queue.length && interTopicDelayMs > 0) {
+      const completed = await waitWithAbort(interTopicDelayMs, signal)
+      if (!completed) {
+        aborted = true
+        break
+      }
+    }
   }
 
   return {

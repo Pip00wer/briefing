@@ -40,6 +40,7 @@ describe('runSequentialTopicRefresh', () => {
     const progressSnapshots: BatchRefreshProgress[] = []
 
     const result = await runSequentialTopicRefresh(topics, {
+      interTopicDelayMs: 0,
       onProgress: (progress) => progressSnapshots.push(progress),
       streamTopic: async (topicId, handlers) => {
         timeline.push(`start:${topicId}`)
@@ -117,5 +118,48 @@ describe('runSequentialTopicRefresh', () => {
       aborted: false,
       errors: ['Cassé : Quota dépassé'],
     })
+  })
+
+  it('pauses only after synthesized topics and aborts delay immediately on cancel', async () => {
+    const topics = [
+      makeTopic(1, 'Synthetise', 1),
+      makeTopic(2, 'Inchange', 1),
+      makeTopic(3, 'Dernier', 1),
+    ]
+    const timeline: string[] = []
+
+    const res = await runSequentialTopicRefresh(topics, {
+      interTopicDelayMs: 25,
+      streamTopic: async (topicId, handlers) => {
+        timeline.push(`topic:${topicId}`)
+        handlers.onDone?.({
+          skipped: topicId === 2,
+          briefing: null,
+        })
+      },
+    })
+    expect(res.aborted).toBe(false)
+    expect(timeline).toEqual(['topic:1', 'topic:2', 'topic:3'])
+
+    const controller = new AbortController()
+    const abortedTopics: number[] = []
+    const start = Date.now()
+
+    setTimeout(() => controller.abort(), 15)
+    const abortedRes = await runSequentialTopicRefresh(
+      [makeTopic(1, 'A', 1), makeTopic(2, 'B', 1)],
+      {
+        signal: controller.signal,
+        interTopicDelayMs: 5000,
+        streamTopic: async (topicId, handlers) => {
+          abortedTopics.push(topicId)
+          handlers.onDone?.({ skipped: false, briefing: null })
+        },
+      },
+    )
+
+    expect(abortedTopics).toEqual([1])
+    expect(abortedRes.aborted).toBe(true)
+    expect(Date.now() - start).toBeLessThan(1000)
   })
 })

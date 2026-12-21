@@ -67,7 +67,7 @@ Ce document recense les chantiers prioritaires identifiés suite à l'audit du d
 - [ ] **Cache HTTP `ETag` / `Last-Modified` partagé globalement sur `sources`** — *Complexité : Moyenne*
   - **Risque :** Si deux sujets partagent la même URL RSS, l'actualisation du sujet A met à jour `etag` / `last_modified` ; le sujet B reçoit ensuite `304 Not Modified` (`items=[]`) et reste sans articles tant que le flux ne change pas.
   - **Fichiers :** [`backend/app/models.py`](../backend/app/models.py), [`backend/app/routers/briefings.py`](../backend/app/routers/briefings.py)
-- [ ] **Rigidité de `_reconcile_output`, absence de backoff `429` et de verrou concurrent** — *Complexité : Faible à Moyenne*
+- [x] **Rigidité de `_reconcile_output`, absence de backoff `429` et de verrou concurrent** — *Complexité : Faible à Moyenne*
   - **Risque :** Une légère variation d'URL par Gemini fait échouer la réconciliation exacte (`by_url.get(url)`), doublant le coût via retry ; aucun backoff exponentiel sur `429 RESOURCE_EXHAUSTED` ni verrou par `topic_id` contre deux rafraîchissements simultanés.
   - **Fichiers :** [`backend/app/services/summarizer.py`](../backend/app/services/summarizer.py), [`backend/app/routers/briefings.py`](../backend/app/routers/briefings.py)
 - [ ] **Évolution du schéma SQLite, rétention des éditions et sources orphelines** — *Complexité : Faible à Moyenne*
