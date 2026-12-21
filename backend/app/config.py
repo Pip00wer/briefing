@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     # Prepared for Prompt 3 (services/summarizer.py)
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-2.5-flash"
+    gemini_fallback_model: str | None = None
     gemini_thinking_budget: int | None = 0
 
     # SQLite tuning
@@ -36,6 +37,14 @@ class Settings(BaseSettings):
         if not stripped:
             raise ValueError("DATABASE_URL cannot be empty")
         return stripped
+
+    @field_validator("gemini_fallback_model", mode="before")
+    @classmethod
+    def strip_gemini_fallback_model(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
 
     @field_validator("gemini_thinking_budget", mode="before")
     @classmethod

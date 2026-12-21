@@ -690,6 +690,89 @@ def test_summarizer_adapts_thinking_config_for_gemini_3_and_retries_on_400(
         get_settings.cache_clear()
 
 
+def test_summarizer_retries_503_and_uses_fallback_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from google.genai import errors as genai_errors
+    from google.genai import types
+
+    from app.config import get_settings
+
+    item = _sample_item()
+
+    def _err_503() -> genai_errors.ServerError:
+        return genai_errors.ServerError(
+            503,
+            {
+                "error": {
+                    "code": 503,
+                    "message": "This model is currently experiencing high demand.",
+                    "status": "UNAVAILABLE",
+                }
+            },
+            None,
+        )
+
+    monkeypatch.setattr(summarizer, "TRANSIENT_RETRY_DELAYS", (0.0, 0.0))
+
+    try:
+        # 1. Transient 503 recovers on retry without needing fallback model
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        monkeypatch.delenv("GEMINI_FALLBACK_MODEL", raising=False)
+        get_settings.cache_clear()
+
+        def _transient_then_ok(*, call_no: int, **_kw: Any) -> Any:
+            if call_no == 1:
+                return _err_503()
+            return SimpleNamespace(text=_sample_output_json(url=item.url))
+
+        transient_client = _FakeGenAIClient(_transient_then_ok)
+        ok_res = asyncio.run(summarizer.summarize_items("Tech", [item], client=transient_client))
+        assert ok_res is not None
+        assert len(transient_client.models.calls) == 2
+
+        # 2. Persistent 503 without fallback raises clear French error after bounded retries
+        always_503_client = _FakeGenAIClient(lambda **_kw: _err_503())
+        with pytest.raises(summarizer.SummarizerAPIError) as exc_info:
+            asyncio.run(summarizer.summarize_items("Tech", [item], client=always_503_client))
+        assert len(always_503_client.models.calls) == 3
+        assert "503 UNAVAILABLE" in str(exc_info.value)
+        assert "surchargé" in str(exc_info.value)
+
+        # 3. Persistent 503 on primary fails over to GEMINI_FALLBACK_MODEL
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+        monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite")
+        monkeypatch.setenv("GEMINI_THINKING_BUDGET", "0")
+        get_settings.cache_clear()
+
+        def _primary_503_fallback_ok(*, model: str, config: Any, **_kw: Any) -> Any:
+            if model == "gemini-2.5-flash":
+                assert config.thinking_config.thinking_budget == 0
+                return _err_503()
+            assert model == "gemini-3.1-flash-lite"
+            assert config.thinking_config is not None
+            assert config.thinking_config.thinking_level == types.ThinkingLevel.MINIMAL
+            assert config.thinking_config.thinking_budget is None
+            return SimpleNamespace(text=_sample_output_json(url=item.url))
+
+        fallback_client = _FakeGenAIClient(_primary_503_fallback_ok)
+        fb_res = asyncio.run(summarizer.summarize_items("Tech", [item], client=fallback_client))
+        assert fb_res is not None
+        assert [c["model"] for c in fallback_client.models.calls] == [
+            "gemini-2.5-flash",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash",
+            "gemini-3.1-flash-lite",
+        ]
+    finally:
+        monkeypatch.delenv("GEMINI_MODEL", raising=False)
+        monkeypatch.delenv("GEMINI_FALLBACK_MODEL", raising=False)
+        monkeypatch.delenv("GEMINI_THINKING_BUDGET", raising=False)
+        get_settings.cache_clear()
+
+
 def test_collect_new_items_normalizes_urls_filters_stale_and_sorts_newest_first() -> None:
     now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
     results = [
