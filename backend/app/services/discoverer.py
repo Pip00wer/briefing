@@ -9,7 +9,6 @@ from collections.abc import Iterable
 from typing import Any
 from urllib.parse import urlparse
 
-from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, Field, ValidationError
 
@@ -248,34 +247,19 @@ async def _call_gemini(
     allow_grounding_fallback: bool,
 ) -> Any:
     """Invoke Gemini generate_content and map errors cleanly without leaking secrets."""
-    try:
-        return await active_client.aio.models.generate_content(
-            model=model,
-            contents=prompt,
-            config=config,
-        )
-    except genai_errors.APIError as exc:
-        if summarizer._is_auth_error(exc):
-            raise summarizer.SummarizerAuthError(
-                "Clé GEMINI_API_KEY invalide ou non autorisée."
-            ) from None
+
+    def _check_grounding_error(exc: Exception) -> None:
         if allow_grounding_fallback and _is_grounding_unavailable_error(exc):
             raise _GroundingUnavailableError() from None
-        safe_detail = summarizer._sanitize_error_message(str(exc), api_key)
-        raise summarizer.SummarizerAPIError(
-            f"Erreur lors de l'appel à Gemini ({safe_detail or 'erreur inconnue'})."
-        ) from None
-    except Exception as exc:
-        if summarizer._is_auth_error(exc):
-            raise summarizer.SummarizerAuthError(
-                "Clé GEMINI_API_KEY invalide ou non autorisée."
-            ) from None
-        if allow_grounding_fallback and _is_grounding_unavailable_error(exc):
-            raise _GroundingUnavailableError() from None
-        safe_detail = summarizer._sanitize_error_message(str(exc), api_key)
-        raise summarizer.SummarizerAPIError(
-            f"Impossible de joindre Gemini ({safe_detail or 'erreur réseau'})."
-        ) from None
+
+    return await summarizer.generate_content_safe(
+        active_client,
+        model=model,
+        contents=prompt,
+        config=config,
+        api_key=api_key,
+        on_before_map_error=_check_grounding_error,
+    )
 
 
 async def discover_sources(
@@ -310,10 +294,8 @@ async def discover_sources(
         resolved_key = raw_key.strip() if raw_key else None
         active_client = client
 
-    thinking_config = (
-        types.ThinkingConfig(thinking_budget=settings.gemini_thinking_budget)
-        if settings.gemini_thinking_budget is not None
-        else None
+    thinking_config = summarizer.build_thinking_config(
+        resolved_model, settings.gemini_thinking_budget
     )
 
     normalized_existing = _normalize_existing_urls(existing_urls)

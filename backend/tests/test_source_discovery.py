@@ -298,3 +298,64 @@ def test_discover_endpoint_handles_missing_key_auth_error_and_bad_json(
     broken_resp = client.post(f"/api/topics/{topic['id']}/sources/discover", json={})
     assert broken_resp.status_code == 502
     assert "format attendu" in broken_resp.json()["detail"]
+
+
+def test_discover_sources_uses_minimal_thinking_on_gemini_3_and_retries_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google.genai import errors as genai_errors
+    from google.genai import types
+
+    try:
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        monkeypatch.delenv("GEMINI_THINKING_BUDGET", raising=False)
+        get_settings.cache_clear()
+
+        def handler(*, call_no: int, config: Any, **_kw: Any) -> Any:
+            if call_no == 1:
+                assert config.thinking_config is not None
+                assert config.thinking_config.thinking_level == types.ThinkingLevel.MINIMAL
+                assert config.thinking_config.thinking_budget is None
+                return genai_errors.ClientError(
+                    400,
+                    {
+                        "error": {
+                            "code": 400,
+                            "message": "Request contains an invalid argument.",
+                            "status": "INVALID_ARGUMENT",
+                        }
+                    },
+                    None,
+                )
+            assert config.thinking_config is None
+            assert config.tools is not None
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "suggestions": [
+                            {
+                                "title": "Rust Blog",
+                                "url": "https://blog.rust-lang.org/feed.xml",
+                                "description": "Blog officiel Rust.",
+                            }
+                        ]
+                    }
+                )
+            )
+
+        fake_client = _FakeGenAIClient(handler)
+        suggestions, grounding_used, _notice = asyncio.run(
+            discoverer.discover_sources(
+                query="Rust",
+                topic_name="Rust",
+                client=fake_client,
+                resolver=_mixed_dns,
+            )
+        )
+        assert len(fake_client.models.calls) == 2
+        assert grounding_used is True
+        assert [s.url for s in suggestions] == ["https://blog.rust-lang.org/feed.xml"]
+    finally:
+        monkeypatch.delenv("GEMINI_MODEL", raising=False)
+        monkeypatch.delenv("GEMINI_THINKING_BUDGET", raising=False)
+        get_settings.cache_clear()

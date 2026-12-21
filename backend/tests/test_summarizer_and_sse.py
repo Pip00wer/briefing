@@ -628,6 +628,68 @@ def test_summarizer_sets_thinking_budget_default_and_respects_config(
         get_settings.cache_clear()
 
 
+def test_summarizer_adapts_thinking_config_for_gemini_3_and_retries_on_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from google.genai import errors as genai_errors
+    from google.genai import types
+
+    from app.config import get_settings
+
+    item = _sample_item()
+
+    try:
+        # 1. Gemini 3.5+ with default budget=0 maps to ThinkingLevel.MINIMAL (no thinking_budget=0)
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        monkeypatch.delenv("GEMINI_THINKING_BUDGET", raising=False)
+        get_settings.cache_clear()
+
+        fake_35_client = _FakeGenAIClient(
+            lambda **_kw: SimpleNamespace(text=_sample_output_json(url=item.url))
+        )
+        asyncio.run(summarizer.summarize_items("Tech", [item], client=fake_35_client))
+        cfg_35 = fake_35_client.models.calls[0]["config"]
+        assert cfg_35.thinking_config is not None
+        assert cfg_35.thinking_config.thinking_budget is None
+        assert cfg_35.thinking_config.thinking_level == types.ThinkingLevel.MINIMAL
+
+        # 2. Legacy Gemini 2.0 disables thinking_config altogether
+        assert summarizer.build_thinking_config("gemini-2.0-flash", 0) is None
+
+        # 3. Any model rejecting thinking_config with 400 INVALID_ARGUMENT retries without it
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-pro")
+        monkeypatch.setenv("GEMINI_THINKING_BUDGET", "0")
+        get_settings.cache_clear()
+
+        def _reject_thinking_then_succeed(*, call_no: int, config: Any, **_kw: Any) -> Any:
+            if call_no == 1:
+                assert config.thinking_config is not None
+                return genai_errors.ClientError(
+                    400,
+                    {
+                        "error": {
+                            "code": 400,
+                            "message": "Request contains an invalid argument.",
+                            "status": "INVALID_ARGUMENT",
+                        }
+                    },
+                    None,
+                )
+            assert config.thinking_config is None
+            return SimpleNamespace(text=_sample_output_json(url=item.url))
+
+        retry_client = _FakeGenAIClient(_reject_thinking_then_succeed)
+        result = asyncio.run(summarizer.summarize_items("Tech", [item], client=retry_client))
+        assert result is not None
+        assert len(retry_client.models.calls) == 2
+    finally:
+        monkeypatch.delenv("GEMINI_MODEL", raising=False)
+        monkeypatch.delenv("GEMINI_THINKING_BUDGET", raising=False)
+        get_settings.cache_clear()
+
+
 def test_collect_new_items_normalizes_urls_filters_stale_and_sorts_newest_first() -> None:
     now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
     results = [

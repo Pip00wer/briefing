@@ -172,7 +172,7 @@ BASIC_AUTH_HASH='$2a$14$...'
 | `CORS_ORIGINS` | Origines autorisées, séparées par des virgules | — |
 | `GEMINI_API_KEY` | Clé API Gemini (requise pour la synthèse) | — |
 | `GEMINI_MODEL` | Modèle Gemini | `gemini-2.5-flash` |
-| `GEMINI_THINKING_BUDGET` | Budget de tokens de réflexion (`0` = désactivé, `-1` = auto, vide = défaut SDK) | `0` |
+| `GEMINI_THINKING_BUDGET` | Budget de tokens de réflexion (`0` = désactivé ou `MINIMAL` sur Gemini 3+, `-1` = auto, vide = défaut SDK) | `0` |
 | `BASIC_AUTH_USER` | Identifiant HTTP Basic pour Caddy (hors `localhost`) | `admin` |
 | `BASIC_AUTH_HASH` | Hash bcrypt généré par `caddy hash-password`, entre guillemets simples (`'$2a$14$...'`) | — |
 
