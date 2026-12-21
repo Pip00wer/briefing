@@ -93,6 +93,26 @@ export interface SourceKeywordAttachPayload {
   is_private?: boolean
 }
 
+export interface SourceDiscoverPayload {
+  query?: string | null
+  lang?: KeywordLang
+  max_results?: number
+}
+
+export interface DiscoveredSource {
+  url: string
+  title: string
+  type: SourceType
+  description: string | null
+}
+
+export interface SourceDiscoverResponse {
+  query: string
+  grounding_used: boolean
+  notice: string | null
+  suggestions: DiscoveredSource[]
+}
+
 export type RefreshStage = 'collecting' | 'summarizing' | 'skipped'
 
 export interface SseStatusEvent {

@@ -4,10 +4,12 @@ from fastapi import APIRouter, HTTPException, Response, status
 from sqlalchemy import func
 from sqlmodel import Session, select
 
-from app.database import SessionDep
+from app.database import EngineDep, SessionDep
 from app.models import Source, Topic, TopicSource
 from app.schemas import (
     SourceAttach,
+    SourceDiscoverRequest,
+    SourceDiscoverResponse,
     SourceKeywordAttach,
     SourceRead,
     TopicCreate,
@@ -15,6 +17,7 @@ from app.schemas import (
     TopicRead,
     TopicUpdate,
 )
+from app.services import discoverer, summarizer
 from app.utils import build_google_news_rss_url, normalize_source_url, slugify
 
 router = APIRouter(prefix="/topics", tags=["topics"])
@@ -258,6 +261,59 @@ def attach_keyword_source(
         raw_url=rss_url,
         title=effective_label,
         is_private=payload.is_private,
+    )
+
+
+@router.post(
+    "/{topic_id}/sources/discover",
+    response_model=SourceDiscoverResponse,
+)
+async def discover_topic_sources(
+    topic_id: int,
+    payload: SourceDiscoverRequest,
+    db_engine: EngineDep,
+) -> SourceDiscoverResponse:
+    """Suggest public RSS/Atom/GitHub sources for a topic via Gemini + Grounding.
+
+    Closes the SQLite session before performing external Gemini/DNS network calls.
+    """
+    with Session(db_engine) as session:
+        topic = _get_topic_or_404(session, topic_id)
+        topic_name = topic.name
+        attached_urls = list(
+            session.exec(
+                select(Source.url)
+                .join(TopicSource, TopicSource.source_id == Source.id)
+                .where(TopicSource.topic_id == topic_id)
+            ).all()
+        )
+
+    effective_query = payload.query or topic_name
+
+    try:
+        suggestions, grounding_used, notice = await discoverer.discover_sources(
+            query=effective_query,
+            topic_name=topic_name,
+            lang=payload.lang,
+            max_results=payload.max_results,
+            existing_urls=attached_urls,
+        )
+    except summarizer.SummarizerConfigError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from None
+    except summarizer.SummarizerError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from None
+
+    return SourceDiscoverResponse(
+        query=effective_query,
+        grounding_used=grounding_used,
+        notice=notice,
+        suggestions=suggestions,
     )
 
 

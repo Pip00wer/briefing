@@ -687,6 +687,7 @@ export function TopicWorkspace({ onOpenPublicSlug }: TopicWorkspaceProps) {
           {showSources && (
             <SourcesPanel
               topicId={topicDetail.id}
+              topicName={topicDetail.name}
               sources={topicDetail.sources}
               onSourcesChanged={handleSourcesChanged}
             />

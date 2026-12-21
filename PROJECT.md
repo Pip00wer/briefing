@@ -60,6 +60,7 @@ backend/
     ├── models.py            # Modèles ORM (topics, sources, topic_sources, briefings)
     ├── schemas.py           # Schémas Pydantic API & BriefingOutput
     ├── services/
+    │   ├── discoverer.py    # Découverte de sources via Gemini + Grounding
     │   ├── fetcher.py       # Détection GitHub, httpx + ETag, feedparser, trafilatura
     │   └── summarizer.py    # SDK google-genai + sortie structurée BriefingOutput
     └── routers/

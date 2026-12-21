@@ -3,6 +3,8 @@ import type {
   BriefingRead,
   PublicTopicBriefingRead,
   SourceAttachPayload,
+  SourceDiscoverPayload,
+  SourceDiscoverResponse,
   SourceKeywordAttachPayload,
   SourceRead,
   TopicCreatePayload,
@@ -121,6 +123,16 @@ export async function attachKeywordSource(
   payload: SourceKeywordAttachPayload,
 ): Promise<SourceRead> {
   return requestJson<SourceRead>(`/api/topics/${topicId}/sources/keyword`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function discoverSources(
+  topicId: number,
+  payload: SourceDiscoverPayload = {},
+): Promise<SourceDiscoverResponse> {
+  return requestJson<SourceDiscoverResponse>(`/api/topics/${topicId}/sources/discover`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
