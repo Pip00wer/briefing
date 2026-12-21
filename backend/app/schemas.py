@@ -164,6 +164,8 @@ class SourceDiscoverResponse(BaseModel):
     grounding_used: bool
     notice: str | None = None
     suggestions: list[DiscoveredSource] = Field(default_factory=list)
+
+
 class SourceRead(BaseModel):
     """Source representation attached to a topic."""
 
@@ -197,6 +199,22 @@ class TopicCreate(BaseModel):
     @field_validator("name")
     @classmethod
     def strip_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Topic name cannot be blank")
+        return cleaned
+
+
+class TopicCloneRequest(BaseModel):
+    """Optional payload when cloning a public topic into the user's workspace."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("Topic name cannot be blank")

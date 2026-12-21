@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { MoonIcon, SunIcon } from './components/Icons'
 import { PublicBriefingPage } from './components/PublicBriefingPage'
-import { TopicWorkspace } from './components/TopicWorkspace'
+import { ACTIVE_TOPIC_STORAGE_KEY, TopicWorkspace } from './components/TopicWorkspace'
+import type { TopicDetailRead } from './types/api'
 
 type Theme = 'light' | 'dark'
 
@@ -35,6 +36,10 @@ function parsePublicSlug(pathname: string): string | null {
 export default function App() {
   const [pathname, setPathname] = useState(() => window.location.pathname)
   const [theme, setTheme] = useState<Theme>(getInitialTheme)
+  const [clonedRedirect, setClonedRedirect] = useState<{
+    topicId: number
+    message: string
+  } | null>(null)
 
   useEffect(() => {
     const root = document.documentElement
@@ -63,6 +68,27 @@ export default function App() {
     window.history.pushState(null, '', targetPath)
     setPathname(targetPath)
     window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  const clearClonedRedirect = useCallback(() => {
+    setClonedRedirect(null)
+  }, [])
+
+  const handleTopicCloned = (cloned: TopicDetailRead) => {
+    try {
+      window.localStorage.setItem(ACTIVE_TOPIC_STORAGE_KEY, String(cloned.id))
+    } catch {
+      // Ignore storage access errors
+    }
+    const sourceLabel =
+      cloned.source_count === 0
+        ? 'aucune source publique'
+        : `${cloned.source_count} source${cloned.source_count > 1 ? 's' : ''} publique${cloned.source_count > 1 ? 's' : ''}`
+    setClonedRedirect({
+      topicId: cloned.id,
+      message: `Sujet « ${cloned.name} » cloné (${sourceLabel}).`,
+    })
+    navigateTo('/')
   }
 
   const publicSlug = parsePublicSlug(pathname)
@@ -122,10 +148,14 @@ export default function App() {
             <PublicBriefingPage
               slug={publicSlug}
               onNavigateHome={() => navigateTo('/')}
+              onTopicCloned={handleTopicCloned}
             />
           ) : (
             <TopicWorkspace
               onOpenPublicSlug={(slug) => navigateTo(`/p/${encodeURIComponent(slug)}`)}
+              initialTopicId={clonedRedirect?.topicId ?? null}
+              initialNotice={clonedRedirect?.message ?? null}
+              onConsumeInitialSelection={clearClonedRedirect}
             />
           )}
         </main>

@@ -22,11 +22,18 @@
 
 	# Authentification HTTP Basic hors localhost :
 	# - Protège toutes les routes privées (/api/topics*, /refresh, interface principale, etc.)
-	# - Laisse accessibles sans authentification les routes publiques (/api/public/*, /p/*),
-	#   les assets statiques nécessaires au rendu (/assets/*, /favicon.ico) et /health
+	#   ainsi que toute écriture sur /api/public/* (notamment POST /api/public/{slug}/clone),
+	#   car l'instance est mono-utilisateur (un visiteur anonyme ne doit pas pouvoir écrire
+	#   dans l'espace SQLite du propriétaire).
+	# - Laisse accessibles sans authentification uniquement la lecture publique
+	#   (GET/HEAD /api/public/*, /p/*), les assets statiques (/assets/*, /favicon.ico) et /health.
 	@protected {
 		not host localhost 127.0.0.1
-		not path /api/public/* /p/* /assets/* /favicon.ico /health
+		not path /p/* /assets/* /favicon.ico /health
+		not {
+			method GET HEAD
+			path /api/public/*
+		}
 	}
 	basic_auth @protected {
 		{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}

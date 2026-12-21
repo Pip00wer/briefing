@@ -2,12 +2,13 @@
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query, Response, status
+from fastapi import APIRouter, Body, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import TypeAdapter
 from sqlalchemy import func
@@ -16,6 +17,7 @@ from sqlmodel import Session, select
 
 from app.database import EngineDep, SessionDep
 from app.models import Briefing, Source, Topic, TopicSource
+from app.routers.topics import generate_unique_slug, to_source_read
 from app.schemas import (
     BriefingCard,
     BriefingHistoryResponse,
@@ -23,6 +25,8 @@ from app.schemas import (
     BriefingRead,
     PublicSourceRead,
     PublicTopicBriefingRead,
+    TopicCloneRequest,
+    TopicDetailRead,
 )
 from app.services import fetcher, summarizer
 from app.utils import normalize_article_url
@@ -447,27 +451,65 @@ def list_briefing_history(
     )
 
 
+_COPY_SUFFIX_RE = re.compile(r"\s*\(copie(?:\s+\d+)?\)$", re.IGNORECASE)
+_TOPIC_NAME_MAX_LENGTH = 120
+
+
+def _topic_name_exists(session: Session, name: str) -> bool:
+    stmt = select(Topic.id).where(func.lower(Topic.name) == name.lower())
+    return session.exec(stmt).first() is not None
+
+
+def _generate_unique_topic_name(session: Session, desired_name: str) -> str:
+    """Return a unique topic name, appending ' (copie)' or ' (copie N)' on collision."""
+    cleaned = desired_name.strip()[:_TOPIC_NAME_MAX_LENGTH] or "Sujet"
+    if not _topic_name_exists(session, cleaned):
+        return cleaned
+
+    base = _COPY_SUFFIX_RE.sub("", cleaned).strip() or cleaned
+    suffix = " (copie)"
+    index = 2
+    while True:
+        max_base_len = _TOPIC_NAME_MAX_LENGTH - len(suffix)
+        truncated_base = base[:max_base_len].rstrip() or "Sujet"
+        candidate = f"{truncated_base}{suffix}"
+        if not _topic_name_exists(session, candidate):
+            return candidate
+        suffix = f" (copie {index})"
+        index += 1
+
+
+def _get_public_topic_or_404(session: Session, slug: str) -> Topic:
+    topic = session.exec(
+        select(Topic).where(Topic.slug == slug, Topic.is_public.is_(True))  # type: ignore[union-attr]
+    ).first()
+    if topic is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Public topic not found")
+    return topic
+
+
+def _get_public_topic_sources(session: Session, topic_id: int) -> list[Source]:
+    return list(
+        session.exec(
+            select(Source)
+            .join(TopicSource, TopicSource.source_id == Source.id)
+            .where(
+                TopicSource.topic_id == topic_id,
+                TopicSource.is_private.is_(False),  # type: ignore[union-attr]
+            )
+            .order_by(Source.id)
+        ).all()
+    )
+
+
 @router.get("/public/{slug}", response_model=PublicTopicBriefingRead)
 def get_public_topic_briefing(
     slug: str,
     session: SessionDep,
 ) -> PublicTopicBriefingRead:
     """Read-only public playlist endpoint (strictly zero fetch / zero LLM cost)."""
-    topic = session.exec(
-        select(Topic).where(Topic.slug == slug, Topic.is_public.is_(True))  # type: ignore[union-attr]
-    ).first()
-    if topic is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Public topic not found")
-
-    source_rows = session.exec(
-        select(Source)
-        .join(TopicSource, TopicSource.source_id == Source.id)
-        .where(
-            TopicSource.topic_id == topic.id,
-            TopicSource.is_private.is_(False),  # type: ignore[union-attr]
-        )
-        .order_by(Source.id)
-    ).all()
+    topic = _get_public_topic_or_404(session, slug)
+    source_rows = _get_public_topic_sources(session, topic.id)  # type: ignore[arg-type]
     latest = _get_latest_briefing(session, topic.id)  # type: ignore[arg-type]
 
     return PublicTopicBriefingRead(
@@ -483,4 +525,61 @@ def get_public_topic_briefing(
             for src in source_rows
         ],
         briefing=_serialize_briefing(latest) if latest is not None else None,
+    )
+
+
+@router.post(
+    "/public/{slug}/clone",
+    response_model=TopicDetailRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def clone_public_topic(
+    slug: str,
+    session: SessionDep,
+    payload: Annotated[TopicCloneRequest | None, Body()] = None,
+) -> TopicDetailRead:
+    """Clone a public topic and its non-private sources into the user's workspace.
+
+    Zero-cost operation: never calls fetcher or summarizer, never clones briefings
+    or private (is_private=True) sources.
+    """
+    source_topic = _get_public_topic_or_404(session, slug)
+    public_sources = _get_public_topic_sources(session, source_topic.id)  # type: ignore[arg-type]
+
+    desired_name = (
+        payload.name
+        if payload is not None and payload.name is not None
+        else source_topic.name
+    )
+    cloned_name = _generate_unique_topic_name(session, desired_name)
+    cloned_slug = generate_unique_slug(session, cloned_name)
+
+    cloned_topic = Topic(
+        name=cloned_name,
+        slug=cloned_slug,
+        is_public=False,
+    )
+    session.add(cloned_topic)
+    session.flush()
+
+    for src in public_sources:
+        session.add(
+            TopicSource(
+                topic_id=cloned_topic.id,  # type: ignore[arg-type]
+                source_id=src.id,  # type: ignore[arg-type]
+                is_private=False,
+            )
+        )
+
+    session.commit()
+    session.refresh(cloned_topic)
+
+    return TopicDetailRead(
+        id=cloned_topic.id,  # type: ignore[arg-type]
+        name=cloned_topic.name,
+        slug=cloned_topic.slug,
+        is_public=cloned_topic.is_public,
+        source_count=len(public_sources),
+        created_at=cloned_topic.created_at,
+        sources=[to_source_read(src, is_private=False) for src in public_sources],
     )

@@ -141,7 +141,9 @@ Caddy obtient automatiquement un certificat ACME : le domaine doit pointer vers 
 
 ### Protection d'un VPS public (`basic_auth`)
 
-Sur tout domaine autre que `localhost` / `127.0.0.1`, [`Caddyfile`](Caddyfile) protège automatiquement l'interface principale et toutes les routes privées (`/api/topics*`, `refresh`, etc.) par authentification HTTP Basic, tout en laissant accessibles sans mot de passe les pages partagées (`/p/*`, `/api/public/*`, `/assets/*`) et `/health`. En développement local sur `localhost`, l'authentification reste inactive pour ne pas bloquer le workflow.
+Sur tout domaine autre que `localhost` / `127.0.0.1`, [`Caddyfile`](Caddyfile) protège automatiquement l'interface principale et toutes les routes d'écriture ou de gestion (`/api/topics*`, `refresh`, **`POST /api/public/{slug}/clone`**, etc.) par authentification HTTP Basic, tout en laissant accessibles sans mot de passe la lecture seule des pages partagées (`/p/*`, `GET`/`HEAD` `/api/public/*`), les assets (`/assets/*`) et `/health`. En développement local sur `localhost`, l'authentification reste inactive pour ne pas bloquer le workflow.
+
+> **Pourquoi `POST /api/public/{slug}/clone` reste protégé :** Briefing Personnel est une instance mono-utilisateur (sans comptes visiteurs distincts). Laisser le clonage ouvert sans authentification permettrait à n'importe quel visiteur anonyme d'écrire des sujets dans la base SQLite du propriétaire. Sur un VPS public, seul le propriétaire authentifié peut cloner un sujet dans son espace (et y être redirigé).
 
 Pour activer la protection en production, générez un hash bcrypt avec Caddy puis renseignez `.env` (entourez le hash de **guillemets simples** pour empêcher Docker Compose d'interpréter les `$`) :
 
@@ -201,6 +203,7 @@ Toutes les routes métier sont préfixées par `/api`.
 | `POST` | `/api/topics/{id}/briefing/refresh` | Collecte + synthèse, flux **SSE**. |
 | `GET` | `/api/topics/{id}/briefings` | Historique paginé (`limit`, `offset`). |
 | `GET` | `/api/public/{slug}` | Sujet public en lecture seule (coût nul). |
+| `POST` | `/api/public/{slug}/clone` | Clone un sujet public et ses sources non privées (protégé par `basic_auth` hors `localhost`). |
 
 ### Événements SSE de `refresh`
 

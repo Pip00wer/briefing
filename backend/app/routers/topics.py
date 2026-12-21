@@ -24,9 +24,9 @@ from app.utils import build_google_news_rss_url, normalize_source_url, slugify
 router = APIRouter(prefix="/topics", tags=["topics"])
 
 
-def _generate_unique_slug(session: Session, name: str, exclude_topic_id: int | None = None) -> str:
+def generate_unique_slug(session: Session, name: str, exclude_topic_id: int | None = None) -> str:
     """Return a unique ASCII slug derived from name."""
-    base = slugify(name)
+    base = slugify(name)[:128].strip("-") or "topic"
     candidate = base
     suffix = 2
     while True:
@@ -46,7 +46,7 @@ def _get_topic_or_404(session: Session, topic_id: int) -> Topic:
     return topic
 
 
-def _to_source_read(source: Source, *, is_private: bool) -> SourceRead:
+def to_source_read(source: Source, *, is_private: bool) -> SourceRead:
     return SourceRead(
         id=source.id,  # type: ignore[arg-type]
         url=source.url,
@@ -69,7 +69,7 @@ def _get_topic_sources(session: Session, topic_id: int) -> list[SourceRead]:
         .order_by(Source.id)
     )
     rows = session.exec(stmt).all()
-    return [_to_source_read(source, is_private=is_private) for source, is_private in rows]
+    return [to_source_read(source, is_private=is_private) for source, is_private in rows]
 
 
 @router.get("", response_model=list[TopicRead])
@@ -100,7 +100,7 @@ def create_topic(payload: TopicCreate, session: SessionDep) -> TopicRead:
     """Create a new topic with an automatically generated unique slug."""
     topic = Topic(
         name=payload.name,
-        slug=_generate_unique_slug(session, payload.name),
+        slug=generate_unique_slug(session, payload.name),
         is_public=payload.is_public,
     )
     session.add(topic)
@@ -142,7 +142,7 @@ def update_topic(
     topic = _get_topic_or_404(session, topic_id)
     if payload.name is not None:
         topic.name = payload.name
-        topic.slug = _generate_unique_slug(session, payload.name, exclude_topic_id=topic_id)
+        topic.slug = generate_unique_slug(session, payload.name, exclude_topic_id=topic_id)
     if payload.is_public is not None:
         topic.is_public = payload.is_public
 
@@ -214,7 +214,7 @@ def _attach_source_url(
     session.add(link)
     session.commit()
 
-    return _to_source_read(source, is_private=link.is_private)
+    return to_source_read(source, is_private=link.is_private)
 
 
 @router.post(
@@ -289,7 +289,7 @@ def update_source(
     session.refresh(source)
     session.refresh(link)
 
-    return _to_source_read(source, is_private=link.is_private)
+    return to_source_read(source, is_private=link.is_private)
 
 
 @router.post(

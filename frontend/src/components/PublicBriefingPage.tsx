@@ -1,25 +1,36 @@
 import { useEffect, useState } from 'react'
-import { ApiError, getPublicTopicBriefing } from '../lib/api'
+import { ApiError, clonePublicTopic, getPublicTopicBriefing } from '../lib/api'
 import { extractHostname } from '../lib/security'
-import type { PublicTopicBriefingRead } from '../types/api'
+import type { PublicTopicBriefingRead, TopicDetailRead } from '../types/api'
 import { BriefingView } from './BriefingView'
-import { ExternalLinkIcon, GlobeIcon } from './Icons'
+import { CopyIcon, ExternalLinkIcon, GlobeIcon } from './Icons'
 import { SafeExternalLink } from './SafeExternalLink'
 
 interface PublicBriefingPageProps {
   slug: string
   onNavigateHome: () => void
+  onTopicCloned?: (topic: TopicDetailRead) => void
 }
 
-export function PublicBriefingPage({ slug, onNavigateHome }: PublicBriefingPageProps) {
+export function PublicBriefingPage({
+  slug,
+  onNavigateHome,
+  onTopicCloned,
+}: PublicBriefingPageProps) {
   const [data, setData] = useState<PublicTopicBriefingRead | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [cloning, setCloning] = useState(false)
+  const [cloneError, setCloneError] = useState<string | null>(null)
+  const [clonedTopic, setClonedTopic] = useState<TopicDetailRead | null>(null)
 
   useEffect(() => {
     let active = true
     setLoading(true)
     setError(null)
+    setCloning(false)
+    setCloneError(null)
+    setClonedTopic(null)
 
     getPublicTopicBriefing(slug)
       .then((res) => {
@@ -42,6 +53,30 @@ export function PublicBriefingPage({ slug, onNavigateHome }: PublicBriefingPageP
       active = false
     }
   }, [slug])
+
+  const handleClone = async () => {
+    if (!data || cloning) return
+    setCloning(true)
+    setCloneError(null)
+    try {
+      const cloned = await clonePublicTopic(data.slug)
+      if (onTopicCloned) {
+        onTopicCloned(cloned)
+      } else {
+        setClonedTopic(cloned)
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setCloneError('Authentification requise pour cloner ce sujet dans votre espace.')
+      } else if (err instanceof ApiError && err.status === 404) {
+        setCloneError('Ce sujet public est introuvable ou n’est plus partagé.')
+      } else {
+        setCloneError(err instanceof Error ? err.message : 'Impossible de cloner ce sujet.')
+      }
+    } finally {
+      setCloning(false)
+    }
+  }
 
   return (
     <div>
@@ -102,9 +137,59 @@ export function PublicBriefingPage({ slug, onNavigateHome }: PublicBriefingPageP
       {!loading && data && (
         <div>
           <header className="mb-6">
-            <h1 className="font-editorial text-3xl font-bold tracking-tight sm:text-4xl">
-              {data.name}
-            </h1>
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <h1 className="font-editorial text-3xl font-bold tracking-tight sm:text-4xl">
+                {data.name}
+              </h1>
+
+              <button
+                type="button"
+                onClick={handleClone}
+                disabled={cloning}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                style={{ backgroundColor: 'var(--accent)' }}
+              >
+                <CopyIcon className="h-3.5 w-3.5" />
+                <span>{cloning ? 'Clonage…' : 'Cloner ce sujet'}</span>
+              </button>
+            </div>
+
+            {cloneError && (
+              <div
+                role="alert"
+                className="mt-3 rounded-xl border px-4 py-2.5 text-xs"
+                style={{
+                  borderColor: 'var(--accent)',
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--accent)',
+                }}
+              >
+                {cloneError}
+              </div>
+            )}
+
+            {clonedTopic && (
+              <div
+                className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs"
+                style={{
+                  borderColor: 'var(--border-rule)',
+                  backgroundColor: 'var(--bg-subtle)',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                <span>
+                  Sujet « {clonedTopic.name} » cloné ({clonedTopic.source_count} source
+                  {clonedTopic.source_count > 1 ? 's' : ''}).
+                </span>
+                <button
+                  type="button"
+                  onClick={onNavigateHome}
+                  className="font-medium underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
+                >
+                  Ouvrir mon espace
+                </button>
+              </div>
+            )}
 
             {data.sources.length > 0 && (
               <div className="mt-3 flex flex-wrap items-center gap-2 text-xs" style={{ color: 'var(--ink-muted)' }}>

@@ -5,10 +5,11 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from sqlmodel import Session
+from sqlmodel import Session, select
 
-from app.models import Briefing
+from app.models import Briefing, Source, TopicSource
 from app.schemas import BriefingCard, BriefingOutput, SourceRef
+from app.services import fetcher, summarizer
 
 
 def _make_cards_json(title: str, has_paywall: bool = False) -> str:
@@ -127,3 +128,135 @@ def test_public_slug_is_read_only_and_hides_private_topics_and_sources(
     assert len(payload["sources"]) == 1
     assert payload["sources"][0]["url"] == "https://example.com/public.xml"
     assert payload["briefing"]["overview"] == "Briefing public"
+
+
+def test_clone_public_topic_copies_only_public_sources_and_no_briefings(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _forbid_call(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Public clone must never trigger network fetch or LLM calls")
+
+    monkeypatch.setattr(fetcher, "fetch_source", _forbid_call)
+    monkeypatch.setattr(summarizer, "summarize_items", _forbid_call)
+
+    public_topic = client.post("/api/topics", json={"name": "Veille IA", "is_public": True}).json()
+    client.post(
+        f"/api/topics/{public_topic['id']}/sources",
+        json={"url": "https://example.com/public-rss.xml", "title": "Flux public"},
+    )
+    client.post(
+        f"/api/topics/{public_topic['id']}/sources",
+        json={"url": "https://github.com/fastapi/fastapi", "is_private": False},
+    )
+    client.post(
+        f"/api/topics/{public_topic['id']}/sources",
+        json={"url": "https://example.com/private-notes.xml", "is_private": True},
+    )
+    db_session.add(
+        Briefing(
+            topic_id=public_topic["id"],
+            overview="Synthèse privée potentielle",
+            cards_json=_make_cards_json("Carte"),
+            reading_time_min=2,
+        )
+    )
+    db_session.commit()
+
+    response = client.post(f"/api/public/{public_topic['slug']}/clone")
+    assert response.status_code == 201
+    cloned = response.json()
+
+    assert cloned["id"] != public_topic["id"]
+    assert cloned["name"] == "Veille IA (copie)"
+    assert cloned["slug"] == "veille-ia-copie"
+    assert cloned["is_public"] is False
+    assert cloned["source_count"] == 2
+
+    cloned_urls = {src["url"] for src in cloned["sources"]}
+    assert cloned_urls == {
+        "https://example.com/public-rss.xml",
+        "https://github.com/fastapi/fastapi/releases.atom",
+    }
+    assert all(src["is_private"] is False for src in cloned["sources"])
+    assert "https://example.com/private-notes.xml" not in cloned_urls
+
+    # Shared Source rows are reused (3 total: 2 public + 1 private), not duplicated
+    assert len(db_session.exec(select(Source)).all()) == 3
+    cloned_links = db_session.exec(
+        select(TopicSource).where(TopicSource.topic_id == cloned["id"])
+    ).all()
+    assert len(cloned_links) == 2
+    assert all(link.is_private is False for link in cloned_links)
+
+    # Briefings are not cloned
+    assert client.get(f"/api/topics/{cloned['id']}/briefing").status_code == 204
+
+
+def test_clone_public_topic_handles_name_and_slug_collisions(client: TestClient) -> None:
+    public_topic = client.post("/api/topics", json={"name": "Python", "is_public": True}).json()
+
+    clone1 = client.post(f"/api/public/{public_topic['slug']}/clone")
+    assert clone1.status_code == 201
+    assert clone1.json()["name"] == "Python (copie)"
+    assert clone1.json()["slug"] == "python-copie"
+
+    clone2 = client.post(f"/api/public/{public_topic['slug']}/clone")
+    assert clone2.status_code == 201
+    assert clone2.json()["name"] == "Python (copie 2)"
+    assert clone2.json()["slug"] == "python-copie-2"
+
+    # Making the first clone public and cloning it should not produce "(copie) (copie)"
+    client.patch(f"/api/topics/{clone1.json()['id']}", json={"is_public": True})
+    clone_of_clone = client.post(f"/api/public/{clone1.json()['slug']}/clone")
+    assert clone_of_clone.status_code == 201
+    assert clone_of_clone.json()["name"] == "Python (copie 3)"
+    assert clone_of_clone.json()["slug"] == "python-copie-3"
+
+    # Custom name colliding on slug only (different name, same slugified value)
+    client.post("/api/topics", json={"name": "Ma veille !"})
+    custom = client.post(
+        f"/api/public/{public_topic['slug']}/clone",
+        json={"name": "Ma veille"},
+    )
+    assert custom.status_code == 201
+    assert custom.json()["name"] == "Ma veille"
+    assert custom.json()["slug"] == "ma-veille-2"
+
+    # Long name (120 chars) must stay within column bounds when suffixed
+    long_name = "A" * 120
+    long_public = client.post("/api/topics", json={"name": long_name, "is_public": True}).json()
+    long_clone = client.post(f"/api/public/{long_public['slug']}/clone")
+    assert long_clone.status_code == 201
+    assert len(long_clone.json()["name"]) <= 120
+    assert long_clone.json()["name"].endswith(" (copie)")
+    assert len(long_clone.json()["slug"]) <= 140
+
+
+def test_clone_public_topic_404_and_validation(client: TestClient) -> None:
+    assert client.post("/api/public/inconnu/clone").status_code == 404
+
+    private_topic = client.post("/api/topics", json={"name": "Secret", "is_public": False}).json()
+    assert client.post(f"/api/public/{private_topic['slug']}/clone").status_code == 404
+
+    # Public topic with only private sources clones cleanly with 0 sources
+    only_private = client.post(
+        "/api/topics",
+        json={"name": "Notes", "is_public": True},
+    ).json()
+    client.post(
+        f"/api/topics/{only_private['id']}/sources",
+        json={"url": "https://example.com/only-private.xml", "is_private": True},
+    )
+    cloned_empty = client.post(f"/api/public/{only_private['slug']}/clone")
+    assert cloned_empty.status_code == 201
+    assert cloned_empty.json()["source_count"] == 0
+    assert cloned_empty.json()["sources"] == []
+
+    # Blank custom name rejected with 422
+    invalid = client.post(
+        f"/api/public/{only_private['slug']}/clone",
+        json={"name": "   "},
+    )
+    assert invalid.status_code == 422
