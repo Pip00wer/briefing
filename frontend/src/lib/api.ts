@@ -7,6 +7,7 @@ import type {
   SourceDiscoverResponse,
   SourceKeywordAttachPayload,
   SourceRead,
+  SourceUpdatePayload,
   TopicCreatePayload,
   TopicDetailRead,
   TopicRead,
@@ -124,6 +125,17 @@ export async function attachKeywordSource(
 ): Promise<SourceRead> {
   return requestJson<SourceRead>(`/api/topics/${topicId}/sources/keyword`, {
     method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function updateSource(
+  topicId: number,
+  sourceId: number,
+  payload: SourceUpdatePayload,
+): Promise<SourceRead> {
+  return requestJson<SourceRead>(`/api/topics/${topicId}/sources/${sourceId}`, {
+    method: 'PATCH',
     body: JSON.stringify(payload),
   })
 }

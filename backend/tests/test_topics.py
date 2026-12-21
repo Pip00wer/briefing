@@ -230,3 +230,75 @@ def test_attach_keyword_source_endpoint(client: TestClient) -> None:
         json={"query": "   ", "lang": "fr"},
     )
     assert invalid.status_code == 422
+
+
+def test_patch_topic_source_updates_title_and_privacy_without_detaching(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    topic = client.post("/api/topics", json={"name": "Veille", "is_public": True}).json()
+    attached = client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://example.com/feed.xml", "title": "Flux initial"},
+    ).json()
+    assert attached["is_private"] is False
+    assert attached["last_error"] is None
+    assert attached["last_error_at"] is None
+
+    # Rename only -> keeps is_private intact
+    renamed = client.patch(
+        f"/api/topics/{topic['id']}/sources/{attached['id']}",
+        json={"title": "  Flux renommé  "},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["id"] == attached["id"]
+    assert renamed.json()["title"] == "Flux renommé"
+    assert renamed.json()["is_private"] is False
+
+    # Toggle is_private only -> keeps title intact and hides from public playlist
+    made_private = client.patch(
+        f"/api/topics/{topic['id']}/sources/{attached['id']}",
+        json={"is_private": True},
+    )
+    assert made_private.status_code == 200
+    assert made_private.json()["title"] == "Flux renommé"
+    assert made_private.json()["is_private"] is True
+
+    public_view = client.get(f"/api/public/{topic['slug']}")
+    assert public_view.status_code == 200
+    assert public_view.json()["sources"] == []
+
+    # Blank title clears custom title back to None without detaching source
+    cleared = client.patch(
+        f"/api/topics/{topic['id']}/sources/{attached['id']}",
+        json={"title": "   ", "is_private": False},
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["title"] is None
+    assert cleared.json()["is_private"] is False
+
+    public_view_after = client.get(f"/api/public/{topic['slug']}")
+    assert len(public_view_after.json()["sources"]) == 1
+
+    # Source remains attached with same link
+    links = db_session.exec(
+        select(TopicSource).where(TopicSource.topic_id == topic["id"])
+    ).all()
+    assert len(links) == 1
+    assert links[0].source_id == attached["id"]
+
+    # Missing topic or source link -> 404
+    assert (
+        client.patch(
+            f"/api/topics/9999/sources/{attached['id']}",
+            json={"title": "X"},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.patch(
+            f"/api/topics/{topic['id']}/sources/9999",
+            json={"title": "X"},
+        ).status_code
+        == 404
+    )

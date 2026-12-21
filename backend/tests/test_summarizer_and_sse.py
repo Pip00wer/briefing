@@ -997,3 +997,105 @@ def test_summarize_items_enforces_max_prompt_items_directly() -> None:
     assert output is not None
     assert len(prompts_seen) == 1
     assert len(prompts_seen[0]) == summarizer.MAX_PROMPT_ITEMS
+
+
+def test_sse_refresh_persists_and_clears_source_health_errors(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    topic = client.post("/api/topics", json={"name": "Santé sources"}).json()
+    failing_src = client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://broken.example.com/rss.xml"},
+    ).json()
+    healthy_src = client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://ok.example.com/rss.xml"},
+    ).json()
+
+    err_time_1 = datetime(2026, 12, 21, 9, 0, tzinfo=UTC)
+    err_time_2 = datetime(2026, 12, 21, 10, 0, tzinfo=UTC)
+    ok_time = datetime(2026, 12, 21, 11, 0, tzinfo=UTC)
+
+    # Phase 1: ALL sources fail -> last_error & last_error_at are still persisted for both
+    async def _all_fail(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="error",
+            error=f"Timeout pour {target.url}",
+            fetched_at=err_time_1,
+        )
+
+    monkeypatch.setattr(fetcher, "fetch_source", _all_fail)
+    r_all_fail = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert _parse_sse(r_all_fail.text)[-1][1]["reason"] == "fetch_error"
+
+    detail_after_all_fail = client.get(f"/api/topics/{topic['id']}").json()
+    by_id = {src["id"]: src for src in detail_after_all_fail["sources"]}
+    assert by_id[failing_src["id"]]["last_error"] == "Timeout pour https://broken.example.com/rss.xml"
+    assert by_id[failing_src["id"]]["last_error_at"] is not None
+    assert by_id[healthy_src["id"]]["last_error"] == "Timeout pour https://ok.example.com/rss.xml"
+
+    # Phase 2: healthy_src succeeds with 200 OK while failing_src still errors ->
+    # healthy_src error is cleared, failing_src error is updated.
+    async def _partial_recover(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        if "broken" in target.url:
+            return fetcher.FetchResult(
+                source_url=target.url,
+                source_type="rss",
+                status="error",
+                error="HTTP 502 Bad Gateway",
+                fetched_at=err_time_2,
+            )
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="ok",
+            etag='"ok-etag"',
+            items=[_sample_item(url="https://ok.example.com/post-1")],
+            fetched_at=ok_time,
+        )
+
+    fake_client = _FakeGenAIClient(
+        lambda **_kw: SimpleNamespace(
+            text=_sample_output_json(url="https://ok.example.com/post-1")
+        )
+    )
+    monkeypatch.setattr(fetcher, "fetch_source", _partial_recover)
+    monkeypatch.setattr(summarizer, "_resolve_api_key", lambda _k: "fake-key")
+    monkeypatch.setattr(summarizer, "_get_client", lambda _k: fake_client)
+
+    r_partial = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert _parse_sse(r_partial.text)[-1][1]["skipped"] is False
+
+    detail_after_partial = client.get(f"/api/topics/{topic['id']}").json()
+    by_id = {src["id"]: src for src in detail_after_partial["sources"]}
+    assert by_id[healthy_src["id"]]["last_error"] is None
+    assert by_id[healthy_src["id"]]["last_error_at"] is None
+    assert by_id[healthy_src["id"]]["last_fetched_at"] is not None
+    assert by_id[failing_src["id"]]["last_error"] == "HTTP 502 Bad Gateway"
+    assert by_id[failing_src["id"]]["last_error_at"] is not None
+    assert by_id[failing_src["id"]]["last_fetched_at"] is None
+
+    # Phase 3: failing_src recovers via 304 Not Modified -> error is cleared too
+    async def _all_304(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="not_modified",
+            etag='"recovered-304"',
+            fetched_at=ok_time,
+        )
+
+    monkeypatch.setattr(fetcher, "fetch_source", _all_304)
+    r_304 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert _parse_sse(r_304.text)[-1][1]["reason"] == "not_modified"
+
+    db_session.expire_all()
+    recovered = db_session.get(Source, failing_src["id"])
+    assert recovered is not None
+    assert recovered.last_error is None
+    assert recovered.last_error_at is None
+    assert recovered.last_fetched_at is not None

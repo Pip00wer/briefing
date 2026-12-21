@@ -87,7 +87,7 @@ briefing/
 | Table | Rôle |
 | --- | --- |
 | `topics` | Sujet de veille (`slug` unique, `is_public`). |
-| `sources` | Cache HTTP partagé entre sujets (`url` unique, `etag`, `last_modified`). |
+| `sources` | Cache HTTP partagé entre sujets (`url` unique, `etag`, `last_modified`, `last_error`, `last_error_at`). |
 | `topic_sources` | Liaison N-N sujet ↔ source (`is_private`). |
 | `briefings` | Éditions stockées (la plus récente = édition courante). |
 
@@ -194,6 +194,7 @@ Toutes les routes métier sont préfixées par `/api`.
 | `DELETE` | `/api/topics/{id}` | Supprime un sujet (sources partagées conservées). |
 | `POST` | `/api/topics/{id}/sources` | Attache une source RSS/Atom ou GitHub. |
 | `POST` | `/api/topics/{id}/sources/keyword` | Crée et attache un flux Google News RSS à partir d'un mot-clé (`fr`/`en`). |
+| `PATCH` | `/api/topics/{id}/sources/{source_id}` | Modifie le titre et/ou `is_private` d'une source sans la détacher. |
 | `POST` | `/api/topics/{id}/sources/discover` | Découvre et valide des flux publics pertinents via Gemini + Grounding. |
 | `DELETE` | `/api/topics/{id}/sources/{source_id}` | Détache une source du sujet. |
 | `GET` | `/api/topics/{id}/briefing` | Dernière édition en cache (`204` si aucune). |

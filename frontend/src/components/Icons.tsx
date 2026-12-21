@@ -172,6 +172,43 @@ export function TrashIcon(props: IconProps) {
   )
 }
 
+export function PencilIcon(props: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <path d="M13.5 3.5a1.8 1.8 0 0 1 2.5 2.5L6.7 15.3l-3.2.7.7-3.2 9.3-9.3Z" />
+      <path d="M11.8 5.2l2.5 2.5" />
+    </svg>
+  )
+}
+
+export function AlertTriangleIcon(props: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <path d="M10 3.2 2.8 16h14.4L10 3.2Z" />
+      <path d="M10 8.2v3.6" />
+      <path d="M10 14h.01" />
+    </svg>
+  )
+}
+
 export function SearchIcon(props: IconProps) {
   return (
     <svg
