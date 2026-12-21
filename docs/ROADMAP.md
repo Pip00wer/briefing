@@ -73,7 +73,7 @@ Ce document recense les chantiers prioritaires identifiés suite à l'audit du d
 - [ ] **Évolution du schéma SQLite, rétention des éditions et sources orphelines** — *Complexité : Faible à Moyenne*
   - **Risque :** `init_db()` repose uniquement sur `create_all` (pas de migrations `ALTER TABLE` idempotentes au démarrage) ; `briefings` croît sans purge et `delete_topic` / `detach_source` laissent des lignes orphelines dans `sources`.
   - **Fichiers :** [`backend/app/database.py`](../backend/app/database.py), [`backend/app/routers/topics.py`](../backend/app/routers/topics.py), [`backend/app/routers/briefings.py`](../backend/app/routers/briefings.py)
-- [ ] **Protection Caddy en cas d'exposition sur un VPS public** — *Complexité : Faible (< 30 min)*
+- [x] **Protection Caddy en cas d'exposition sur un VPS public** — *Complexité : Faible (< 30 min)*
   - **Risque :** Les routes d'écriture et `/refresh` n'ont pas d'authentification ; sur un domaine public, protéger tout ce qui n'est pas `/api/public/*` ni `/p/*` avec `basic_auth` dans Caddy évite toute consommation non autorisée de l'API Gemini.
   - **Fichier :** [`Caddyfile`](../Caddyfile)
 - [ ] **`USER_AGENT` générique et erreurs RSS silencieuses** — *Complexité : Faible*

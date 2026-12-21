@@ -137,6 +137,25 @@ curl -fsS "https://${DOMAIN}/health"
 
 Caddy obtient automatiquement un certificat ACME : le domaine doit pointer vers le VPS et les ports `80`/`443` doivent être ouverts. La base SQLite vit dans le volume persistant `briefing_data` (`/app/data`).
 
+### Protection d'un VPS public (`basic_auth`)
+
+Sur tout domaine autre que `localhost` / `127.0.0.1`, [`Caddyfile`](Caddyfile) protège automatiquement l'interface principale et toutes les routes privées (`/api/topics*`, `refresh`, etc.) par authentification HTTP Basic, tout en laissant accessibles sans mot de passe les pages partagées (`/p/*`, `/api/public/*`, `/assets/*`) et `/health`. En développement local sur `localhost`, l'authentification reste inactive pour ne pas bloquer le workflow.
+
+Pour activer la protection en production, générez un hash bcrypt avec Caddy puis renseignez `.env` (entourez le hash de **guillemets simples** pour empêcher Docker Compose d'interpréter les `$`) :
+
+```bash
+docker run --rm caddy:2-alpine caddy hash-password --plaintext 'votre-mot-de-passe'
+```
+
+```env
+DOMAIN=briefing.example.com
+CORS_ORIGINS=https://briefing.example.com
+BASIC_AUTH_USER=admin
+BASIC_AUTH_HASH='$2a$14$...'
+```
+
+> Si `BASIC_AUTH_HASH` est vide hors `localhost`, Caddy refuse par sécurité l'accès aux routes privées (`401 Unauthorized`).
+
 ## Variables d'environnement
 
 ### Docker (racine `.env`)
@@ -150,6 +169,8 @@ Caddy obtient automatiquement un certificat ACME : le domaine doit pointer vers 
 | `GEMINI_API_KEY` | Clé API Gemini (requise pour la synthèse) | — |
 | `GEMINI_MODEL` | Modèle Gemini | `gemini-2.5-flash` |
 | `GEMINI_THINKING_BUDGET` | Budget de tokens de réflexion (`0` = désactivé, `-1` = auto, vide = défaut SDK) | `0` |
+| `BASIC_AUTH_USER` | Identifiant HTTP Basic pour Caddy (hors `localhost`) | `admin` |
+| `BASIC_AUTH_HASH` | Hash bcrypt généré par `caddy hash-password`, entre guillemets simples (`'$2a$14$...'`) | — |
 
 ### Backend local (`backend/.env`)
 
