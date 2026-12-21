@@ -149,10 +149,11 @@ Caddy obtient automatiquement un certificat ACME : le domaine doit pointer vers 
 | `CORS_ORIGINS` | Origines autorisées, séparées par des virgules | — |
 | `GEMINI_API_KEY` | Clé API Gemini (requise pour la synthèse) | — |
 | `GEMINI_MODEL` | Modèle Gemini | `gemini-2.5-flash` |
+| `GEMINI_THINKING_BUDGET` | Budget de tokens de réflexion (`0` = désactivé, `-1` = auto, vide = défaut SDK) | `0` |
 
 ### Backend local (`backend/.env`)
 
-Mêmes clés principales (`APP_ENV`, `DATABASE_URL`, `CORS_ORIGINS`, `GEMINI_API_KEY`, `GEMINI_MODEL`) avec des valeurs adaptées au développement.
+Mêmes clés principales (`APP_ENV`, `DATABASE_URL`, `CORS_ORIGINS`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_THINKING_BUDGET`) avec des valeurs adaptées au développement.
 
 > Ne jamais committer `.env` ni le fichier `.db` : ils sont déjà ignorés par Git.
 

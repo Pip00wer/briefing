@@ -281,11 +281,17 @@ async def summarize_items(
         resolved_key = raw_key.strip() if raw_key else None
         active_client = client
 
+    thinking_config = (
+        types.ThinkingConfig(thinking_budget=settings.gemini_thinking_budget)
+        if settings.gemini_thinking_budget is not None
+        else None
+    )
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION,
         response_mime_type="application/json",
         response_schema=BriefingOutput,
         temperature=0.2,
+        thinking_config=thinking_config,
     )
     prompt = build_user_prompt(topic_name, items)
 

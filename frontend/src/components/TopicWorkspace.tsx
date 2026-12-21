@@ -23,6 +23,19 @@ import { GlobeIcon, HistoryIcon, PlusIcon, RefreshIcon, TrashIcon } from './Icon
 import { RefreshProgress } from './RefreshProgress'
 import { SourcesPanel } from './SourcesPanel'
 
+const ACTIVE_TOPIC_STORAGE_KEY = 'briefing-active-topic-id'
+
+function getSavedTopicId(): number | null {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_TOPIC_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = Number(raw)
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : null
+  } catch {
+    return null
+  }
+}
+
 interface TopicWorkspaceProps {
   onOpenPublicSlug: (slug: string) => void
 }
@@ -81,6 +94,10 @@ export function TopicWorkspace({ onOpenPublicSlug }: TopicWorkspaceProps) {
       }
       if (current && items.some((t) => t.id === current)) {
         return current
+      }
+      const savedId = getSavedTopicId()
+      if (savedId && items.some((t) => t.id === savedId)) {
+        return savedId
       }
       return items[0]?.id ?? null
     })
@@ -141,6 +158,19 @@ export function TopicWorkspace({ onOpenPublicSlug }: TopicWorkspaceProps) {
 
     loadTopicData(selectedTopicId)
   }, [selectedTopicId, loadTopicData, cancelActiveStream])
+
+  useEffect(() => {
+    if (loadingTopics) return
+    try {
+      if (selectedTopicId !== null) {
+        window.localStorage.setItem(ACTIVE_TOPIC_STORAGE_KEY, String(selectedTopicId))
+      } else {
+        window.localStorage.removeItem(ACTIVE_TOPIC_STORAGE_KEY)
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }, [loadingTopics, selectedTopicId])
 
   useEffect(() => {
     return () => {
@@ -234,7 +264,14 @@ export function TopicWorkspace({ onOpenPublicSlug }: TopicWorkspaceProps) {
   }
 
   const handleRefreshBriefing = async () => {
-    if (selectedTopicId === null || isStreaming) return
+    if (
+      selectedTopicId === null ||
+      isStreaming ||
+      !topicDetail ||
+      topicDetail.sources.length === 0
+    ) {
+      return
+    }
     const targetTopicId = selectedTopicId
 
     const controller = new AbortController()
@@ -599,7 +636,13 @@ export function TopicWorkspace({ onOpenPublicSlug }: TopicWorkspaceProps) {
                 <button
                   type="button"
                   onClick={handleRefreshBriefing}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90 cursor-pointer"
+                  disabled={loadingBriefing || topicDetail.sources.length === 0}
+                  title={
+                    topicDetail.sources.length === 0
+                      ? 'Ajoutez au moins une source avant d’actualiser'
+                      : 'Actualiser le briefing'
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:opacity-45 cursor-pointer"
                   style={{ backgroundColor: 'var(--accent)' }}
                 >
                   <RefreshIcon className="h-3.5 w-3.5" />

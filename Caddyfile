@@ -12,8 +12,13 @@
 		X-Frame-Options "DENY"
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
-		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 	}
+
+	# N'envoie pas HSTS en local sur localhost / 127.0.0.1
+	@not_localhost {
+		not host localhost 127.0.0.1
+	}
+	header @not_localhost Strict-Transport-Security "max-age=31536000; includeSubDomains"
 
 	# --- Rate limiting pour /api/public/* (pages partagées, lecture seule) ---
 	# Le module Caddy standard n'inclut pas de limiteur de débit.

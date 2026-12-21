@@ -43,7 +43,7 @@ export function BriefingCardItem({ card, index }: BriefingCardItemProps) {
             title="Article protégé par un paywall — synthèse fondée uniquement sur les extraits publics."
           >
             <LockIcon className="h-3 w-3" />
-            <span>🔒 Paywall</span>
+            <span>Paywall</span>
           </span>
         )}
       </header>
