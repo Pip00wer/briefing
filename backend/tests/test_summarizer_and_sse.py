@@ -580,3 +580,45 @@ def test_public_slug_never_calls_fetcher_or_summarizer(
     response = client.get(f"/api/public/{topic['slug']}")
     assert response.status_code == 200
     assert response.json()["slug"] == topic["slug"]
+
+
+def test_summarizer_sets_thinking_budget_default_and_respects_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from pydantic import ValidationError
+
+    from app.config import Settings, get_settings
+
+    item = _sample_item()
+
+    def _run_with_env(thinking_budget_env: str | None) -> Any:
+        if thinking_budget_env is None:
+            monkeypatch.delenv("GEMINI_THINKING_BUDGET", raising=False)
+        else:
+            monkeypatch.setenv("GEMINI_THINKING_BUDGET", thinking_budget_env)
+        get_settings.cache_clear()
+        fake_client = _FakeGenAIClient(
+            lambda **_kw: SimpleNamespace(text=_sample_output_json(url=item.url))
+        )
+        asyncio.run(summarizer.summarize_items("Tech", [item], client=fake_client))
+        return fake_client.models.calls[0]["config"]
+
+    try:
+        default_config = _run_with_env(None)
+        assert default_config.thinking_config is not None
+        assert default_config.thinking_config.thinking_budget == 0
+
+        capped_config = _run_with_env("512")
+        assert capped_config.thinking_config is not None
+        assert capped_config.thinking_config.thinking_budget == 512
+
+        unset_config = _run_with_env("")
+        assert unset_config.thinking_config is None
+
+        with pytest.raises(ValidationError):
+            Settings(gemini_thinking_budget=-2)  # type: ignore[arg-type]
+    finally:
+        monkeypatch.delenv("GEMINI_THINKING_BUDGET", raising=False)
+        get_settings.cache_clear()

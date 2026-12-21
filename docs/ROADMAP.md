@@ -31,16 +31,16 @@ Ce document recense les chantiers prioritaires identifiés suite à l'audit du d
 
 **Complexité estimée :** Très faible (< 15 min chacun).
 
-- [ ] **Retirer la double icône du badge Paywall** — *Complexité : ~5 min*
+- [x] **Retirer la double icône du badge Paywall** — *Complexité : ~5 min*
   - **Objectif :** Afficher uniquement `<LockIcon />` (ou uniquement l'emoji `🔒`) au lieu des deux côte à côte.
   - **Fichier :** [`frontend/src/components/BriefingCardItem.tsx`](../frontend/src/components/BriefingCardItem.tsx)
-- [ ] **Persister le sujet actif dans `localStorage`** — *Complexité : ~10 min*
+- [x] **Persister le sujet actif dans `localStorage`** — *Complexité : ~10 min*
   - **Objectif :** Retrouver automatiquement la dernière rubrique consultée au rechargement de l'application au lieu de retomber sur le premier sujet de la liste.
   - **Fichier :** [`frontend/src/components/TopicWorkspace.tsx`](../frontend/src/components/TopicWorkspace.tsx)
-- [ ] **Désactiver ou plafonner le *thinking* par défaut sur `gemini-2.5-flash`** — *Complexité : ~10 min*
+- [x] **Désactiver ou plafonner le *thinking* par défaut sur `gemini-2.5-flash`** — *Complexité : ~10 min*
   - **Objectif :** Réduire la latence SSE et la facture de tokens de sortie en passant `thinking_config=types.ThinkingConfig(thinking_budget=0)` (ou un plafond configurable) dans `GenerateContentConfig`.
   - **Fichiers :** [`backend/app/services/summarizer.py`](../backend/app/services/summarizer.py), [`backend/app/config.py`](../backend/app/config.py)
-- [ ] **Aligner la config locale Docker et l'état du bouton Actualiser** — *Complexité : ~15 min*
+- [x] **Aligner la config locale Docker et l'état du bouton Actualiser** — *Complexité : ~15 min*
   - **Objectif :** Harmoniser `DOMAIN` et `CORS_ORIGINS` dans `.env.example`, ne pas envoyer `Strict-Transport-Security` en local sur `localhost` dans `Caddyfile`, et désactiver le bouton *Actualiser* quand `topicDetail.sources.length === 0`.
   - **Fichiers :** [`.env.example`](../.env.example), [`Caddyfile`](../Caddyfile), [`frontend/src/components/TopicWorkspace.tsx`](../frontend/src/components/TopicWorkspace.tsx)
 

@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     # Prepared for Prompt 3 (services/summarizer.py)
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-2.5-flash"
+    gemini_thinking_budget: int | None = 0
 
     # SQLite tuning
     sqlite_busy_timeout_ms: int = 5000
@@ -35,6 +36,20 @@ class Settings(BaseSettings):
         if not stripped:
             raise ValueError("DATABASE_URL cannot be empty")
         return stripped
+
+    @field_validator("gemini_thinking_budget", mode="before")
+    @classmethod
+    def validate_gemini_thinking_budget(cls, value: object) -> int | None:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        if isinstance(value, bool):
+            raise ValueError("GEMINI_THINKING_BUDGET must be an integer >= -1")
+        parsed = int(value)  # type: ignore[arg-type]
+        if parsed < -1:
+            raise ValueError(
+                "GEMINI_THINKING_BUDGET must be >= -1 (0 disables thinking, -1 is automatic)"
+            )
+        return parsed
 
     @property
     def cors_origins_list(self) -> list[str]:
