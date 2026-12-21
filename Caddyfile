@@ -20,6 +20,18 @@
 	}
 	header @not_localhost Strict-Transport-Security "max-age=31536000; includeSubDomains"
 
+	# Authentification HTTP Basic hors localhost :
+	# - Protège toutes les routes privées (/api/topics*, /refresh, interface principale, etc.)
+	# - Laisse accessibles sans authentification les routes publiques (/api/public/*, /p/*),
+	#   les assets statiques nécessaires au rendu (/assets/*, /favicon.ico) et /health
+	@protected {
+		not host localhost 127.0.0.1
+		not path /api/public/* /p/* /assets/* /favicon.ico /health
+	}
+	basic_auth @protected {
+		{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
+	}
+
 	# --- Rate limiting pour /api/public/* (pages partagées, lecture seule) ---
 	# Le module Caddy standard n'inclut pas de limiteur de débit.
 	# Option recommandée : reconstruire l'image Caddy avec le plugin
