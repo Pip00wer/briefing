@@ -20,9 +20,9 @@ from app.utils import build_google_news_rss_url, normalize_source_url, slugify
 router = APIRouter(prefix="/topics", tags=["topics"])
 
 
-def _generate_unique_slug(session: Session, name: str, exclude_topic_id: int | None = None) -> str:
+def generate_unique_slug(session: Session, name: str, exclude_topic_id: int | None = None) -> str:
     """Return a unique ASCII slug derived from name."""
-    base = slugify(name)
+    base = slugify(name)[:128].strip("-") or "topic"
     candidate = base
     suffix = 2
     while True:
@@ -93,7 +93,7 @@ def create_topic(payload: TopicCreate, session: SessionDep) -> TopicRead:
     """Create a new topic with an automatically generated unique slug."""
     topic = Topic(
         name=payload.name,
-        slug=_generate_unique_slug(session, payload.name),
+        slug=generate_unique_slug(session, payload.name),
         is_public=payload.is_public,
     )
     session.add(topic)
@@ -135,7 +135,7 @@ def update_topic(
     topic = _get_topic_or_404(session, topic_id)
     if payload.name is not None:
         topic.name = payload.name
-        topic.slug = _generate_unique_slug(session, payload.name, exclude_topic_id=topic_id)
+        topic.slug = generate_unique_slug(session, payload.name, exclude_topic_id=topic_id)
     if payload.is_public is not None:
         topic.is_public = payload.is_public
 

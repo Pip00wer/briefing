@@ -5,6 +5,7 @@ import type {
   SourceAttachPayload,
   SourceKeywordAttachPayload,
   SourceRead,
+  TopicClonePayload,
   TopicCreatePayload,
   TopicDetailRead,
   TopicRead,
@@ -155,4 +156,14 @@ export async function listBriefingHistory(
 
 export async function getPublicTopicBriefing(slug: string): Promise<PublicTopicBriefingRead> {
   return requestJson<PublicTopicBriefingRead>(`/api/public/${encodeURIComponent(slug)}`)
+}
+
+export async function clonePublicTopic(
+  slug: string,
+  payload?: TopicClonePayload,
+): Promise<TopicDetailRead> {
+  return requestJson<TopicDetailRead>(`/api/public/${encodeURIComponent(slug)}/clone`, {
+    method: 'POST',
+    body: JSON.stringify(payload ?? {}),
+  })
 }

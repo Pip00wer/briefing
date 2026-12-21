@@ -154,6 +154,22 @@ class TopicCreate(BaseModel):
         return cleaned
 
 
+class TopicCloneRequest(BaseModel):
+    """Optional payload when cloning a public topic into the user's workspace."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Topic name cannot be blank")
+        return cleaned
+
+
 class TopicUpdate(BaseModel):
     """Payload to update an existing topic."""
 

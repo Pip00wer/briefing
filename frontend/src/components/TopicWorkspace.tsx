@@ -23,7 +23,7 @@ import { GlobeIcon, HistoryIcon, PlusIcon, RefreshIcon, TrashIcon } from './Icon
 import { RefreshProgress } from './RefreshProgress'
 import { SourcesPanel } from './SourcesPanel'
 
-const ACTIVE_TOPIC_STORAGE_KEY = 'briefing-active-topic-id'
+export const ACTIVE_TOPIC_STORAGE_KEY = 'briefing-active-topic-id'
 
 function getSavedTopicId(): number | null {
   try {
@@ -38,9 +38,17 @@ function getSavedTopicId(): number | null {
 
 interface TopicWorkspaceProps {
   onOpenPublicSlug: (slug: string) => void
+  initialTopicId?: number | null
+  initialNotice?: string | null
+  onConsumeInitialSelection?: () => void
 }
 
-export function TopicWorkspace({ onOpenPublicSlug }: TopicWorkspaceProps) {
+export function TopicWorkspace({
+  onOpenPublicSlug,
+  initialTopicId = null,
+  initialNotice = null,
+  onConsumeInitialSelection,
+}: TopicWorkspaceProps) {
   const [topics, setTopics] = useState<TopicRead[]>([])
   const [selectedTopicId, setSelectedTopicId] = useState<number | null>(null)
   const [topicDetail, setTopicDetail] = useState<TopicDetailRead | null>(null)
@@ -76,6 +84,8 @@ export function TopicWorkspace({ onOpenPublicSlug }: TopicWorkspaceProps) {
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null)
   const [errorEvent, setErrorEvent] = useState<SseErrorEvent | null>(null)
   const streamAbortRef = useRef<AbortController | null>(null)
+  const initialTopicIdRef = useRef<number | null>(initialTopicId)
+  const pendingNoticeRef = useRef<string | null>(initialNotice)
 
   const cancelActiveStream = useCallback(() => {
     if (streamAbortRef.current) {
@@ -107,7 +117,7 @@ export function TopicWorkspace({ onOpenPublicSlug }: TopicWorkspaceProps) {
   useEffect(() => {
     let active = true
     setLoadingTopics(true)
-    refreshTopicsList()
+    refreshTopicsList(initialTopicIdRef.current ?? undefined)
       .catch((err) => {
         if (!active) return
         setGlobalError(err instanceof Error ? err.message : 'Impossible de charger les sujets.')
@@ -143,7 +153,18 @@ export function TopicWorkspace({ onOpenPublicSlug }: TopicWorkspaceProps) {
     setStatusEvent(null)
     setSourceEvents([])
     setStreamingCards([])
-    setNoticeMessage(null)
+    if (
+      pendingNoticeRef.current !== null &&
+      selectedTopicId !== null &&
+      selectedTopicId === initialTopicIdRef.current
+    ) {
+      setNoticeMessage(pendingNoticeRef.current)
+      pendingNoticeRef.current = null
+      initialTopicIdRef.current = null
+      onConsumeInitialSelection?.()
+    } else {
+      setNoticeMessage(null)
+    }
     setErrorEvent(null)
     setIsRenaming(false)
     setConfirmingDelete(false)
@@ -157,7 +178,7 @@ export function TopicWorkspace({ onOpenPublicSlug }: TopicWorkspaceProps) {
     }
 
     loadTopicData(selectedTopicId)
-  }, [selectedTopicId, loadTopicData, cancelActiveStream])
+  }, [selectedTopicId, loadTopicData, cancelActiveStream, onConsumeInitialSelection])
 
   useEffect(() => {
     if (loadingTopics) return

@@ -75,6 +75,10 @@ export interface TopicCreatePayload {
   is_public?: boolean
 }
 
+export interface TopicClonePayload {
+  name?: string
+}
+
 export interface TopicUpdatePayload {
   name?: string
   is_public?: boolean
