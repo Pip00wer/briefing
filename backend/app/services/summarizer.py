@@ -23,9 +23,15 @@ from app.utils import normalize_article_url
 MAX_OUTPUT_RETRIES = 1
 MAX_PROMPT_ITEMS = 25
 TRANSIENT_RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0)
+RATE_LIMIT_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0)
+MAX_RATE_LIMIT_RETRY_DELAY_SECONDS = 15.0
 
 _API_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
 _KEY_PARAM_PATTERN = re.compile(r"(key=)[^&\s\"']+", re.IGNORECASE)
+_RETRY_DELAY_PATTERN = re.compile(
+    r"(?:retry\s+in|retryDelay['\"]?\s*[:=]\s*['\"]?)\s*(\d+(?:\.\d+)?)\s*s",
+    re.IGNORECASE,
+)
 _GEMINI_3_PLUS_RE = re.compile(r"^gemini-(?:[3-9]|\d{2,})(?:[.\-]|$)")
 _GEMINI_NO_THINKING_RE = re.compile(r"^gemini-(?:1\.|2\.0)(?:[.\-]|$)")
 
@@ -161,18 +167,49 @@ def _is_transient_error(exc: Exception) -> bool:
     )
 
 
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """Detect Gemini 429 RESOURCE_EXHAUSTED quota or rate-limit errors."""
+    if _is_auth_error(exc):
+        return False
+    if getattr(exc, "code", None) == 429:
+        return True
+    if str(getattr(exc, "status", "")).upper() == "RESOURCE_EXHAUSTED":
+        return True
+    msg = str(exc).upper()
+    return "429" in msg or "RESOURCE_EXHAUSTED" in msg
+
+
+def _is_hard_zero_quota_error(exc: Exception) -> bool:
+    """Return True when a 429 indicates an explicit zero quota rather than burst throttling."""
+    msg = str(exc).upper()
+    return "LIMIT: 0" in msg or "LIMIT:0" in msg
+
+
+def _extract_retry_delay_seconds(exc: Exception) -> float | None:
+    """Extract an optional server-suggested retry delay in seconds from an error message."""
+    match = _RETRY_DELAY_PATTERN.search(str(exc))
+    if match is None:
+        return None
+    try:
+        delay = float(match.group(1))
+    except ValueError:
+        return None
+    if delay <= 0:
+        return None
+    return min(MAX_RATE_LIMIT_RETRY_DELAY_SECONDS, max(0.5, delay))
+
+
 def _should_try_fallback_model(exc: Exception) -> bool:
     """Return True when failing over to a backup model may recover the request."""
     if _is_auth_error(exc):
         return False
-    if _is_transient_error(exc):
+    if _is_transient_error(exc) or _is_rate_limit_error(exc):
         return True
-    if getattr(exc, "code", None) in {404, 429}:
+    if getattr(exc, "code", None) in {404}:
         return True
-    if str(getattr(exc, "status", "")).upper() in {"NOT_FOUND", "RESOURCE_EXHAUSTED"}:
+    if str(getattr(exc, "status", "")).upper() in {"NOT_FOUND"}:
         return True
-    msg = str(exc).upper()
-    return any(token in msg for token in ("429", "RESOURCE_EXHAUSTED", "404 NOT_FOUND"))
+    return "404 NOT_FOUND" in str(exc).upper()
 
 
 def build_thinking_config(
@@ -199,6 +236,12 @@ def _raise_mapped_gemini_error(exc: Exception, api_key: str | None) -> None:
     """Translate a Gemini SDK or transport exception into a domain error."""
     if _is_auth_error(exc):
         raise SummarizerAuthError("Clé GEMINI_API_KEY invalide ou non autorisée.") from None
+    if _is_rate_limit_error(exc):
+        raise SummarizerAPIError(
+            "Quota ou débit Gemini dépassé (429 RESOURCE_EXHAUSTED). "
+            "Patientez quelques instants ou vérifiez vos quotas sur Google AI Studio.",
+            code="rate_limited",
+        ) from None
     safe_detail = _sanitize_error_message(str(exc), api_key)
     if getattr(exc, "code", None) == 503 or "UNAVAILABLE" in safe_detail.upper():
         raise SummarizerAPIError(
@@ -240,6 +283,7 @@ async def generate_content_safe(
             )
         )
         transient_attempt = 0
+        rate_limit_attempt = 0
         used_thinking_fallback = False
 
         while True:
@@ -272,6 +316,23 @@ async def generate_content_safe(
                     if delay > 0:
                         await asyncio.sleep(delay)
                     continue
+                if _is_rate_limit_error(exc):
+                    if model_idx + 1 < len(candidate_models):
+                        break
+                    if not _is_hard_zero_quota_error(exc) and rate_limit_attempt < len(
+                        RATE_LIMIT_RETRY_DELAYS
+                    ):
+                        base_delay = RATE_LIMIT_RETRY_DELAYS[rate_limit_attempt]
+                        rate_limit_attempt += 1
+                        if base_delay > 0:
+                            suggested = _extract_retry_delay_seconds(exc)
+                            delay = (
+                                min(MAX_RATE_LIMIT_RETRY_DELAY_SECONDS, max(base_delay, suggested))
+                                if suggested is not None
+                                else base_delay
+                            )
+                            await asyncio.sleep(delay)
+                        continue
                 if model_idx + 1 < len(candidate_models) and _should_try_fallback_model(exc):
                     break
                 _raise_mapped_gemini_error(exc, api_key)

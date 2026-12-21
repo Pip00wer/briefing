@@ -36,6 +36,15 @@ router = APIRouter(tags=["briefings"])
 _CARDS_ADAPTER = TypeAdapter(list[BriefingCard])
 _URLS_ADAPTER = TypeAdapter(list[str])
 DEFAULT_KNOWN_URLS_EDITIONS = 10
+_topic_refresh_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_topic_refresh_lock(topic_id: int) -> asyncio.Lock:
+    lock = _topic_refresh_locks.get(topic_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _topic_refresh_locks[topic_id] = lock
+    return lock
 
 
 @dataclass(frozen=True)
@@ -248,168 +257,188 @@ async def refresh_topic_briefing(
         known_urls = _extract_known_urls(recent_rows)
 
     latest_payload = latest_briefing.model_dump(mode="json") if latest_briefing else None
+    refresh_lock = _get_topic_refresh_lock(topic_id)
+    if refresh_lock.locked():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Une actualisation est déjà en cours pour ce sujet.",
+        )
 
     async def event_stream() -> AsyncIterator[str]:
-        yield _format_sse(
-            "status",
-            {
-                "stage": "collecting",
-                "message": "Collecte des sources en cours…",
-                "total_sources": len(sources),
-            },
-        )
-
-        if not sources:
-            yield _format_sse(
-                "status",
-                {
-                    "stage": "skipped",
-                    "message": "Aucune source attachée à ce sujet.",
-                },
-            )
-            yield _format_sse(
-                "done",
-                {"skipped": True, "reason": "no_sources", "briefing": latest_payload},
-            )
-            return
-
-        # Fetch all sources concurrently outside any DB session, streaming each completion.
-        results: list[tuple[_SourceSnapshot, fetcher.FetchResult]] = []
-        semaphore = asyncio.Semaphore(max(1, fetcher.DEFAULT_CONCURRENCY))
-
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(fetcher.DEFAULT_TIMEOUT_SECONDS),
-            follow_redirects=False,
-            headers={"User-Agent": fetcher.USER_AGENT},
-        ) as http_client:
-
-            async def _run_one(
-                snap: _SourceSnapshot,
-            ) -> tuple[_SourceSnapshot, fetcher.FetchResult]:
-                target = fetcher.SourceTarget(
-                    url=snap.url,
-                    etag=snap.etag,
-                    last_modified=snap.last_modified,
-                )
-                async with semaphore:
-                    try:
-                        res = await fetcher.fetch_source(target, client=http_client)
-                    except Exception:
-                        res = fetcher.FetchResult(
-                            source_url=snap.url,
-                            source_type=snap.type,  # type: ignore[arg-type]
-                            status="error",
-                            error="Échec inattendu lors de la collecte de la source.",
-                        )
-                    return snap, res
-
-            tasks = [asyncio.create_task(_run_one(snap)) for snap in sources]
-            for completed in asyncio.as_completed(tasks):
-                snap, res = await completed
-                results.append((snap, res))
-                yield _format_sse(
-                    "source_done",
-                    {
-                        "source_id": snap.id,
-                        "url": snap.url,
-                        "status": res.status,
-                        "items_count": len(res.items),
-                        "error": res.error,
-                    },
-                )
-
-        # Strict incremental guard: never call Gemini if all sources are 304 or no new items.
-        ordered_results = [res for _, res in sorted(results, key=lambda pair: pair[0].id)]
-        fresh_items = summarizer.collect_new_items(
-            ordered_results,
-            known_urls=known_urls,
-            max_age=fetcher.DEFAULT_MAX_ITEM_AGE,
-        )
-        if not fresh_items:
-            all_not_modified = all(res.status == "not_modified" for _, res in results)
-            all_errors = all(res.status == "error" for _, res in results)
-            if all_not_modified:
-                reason = "not_modified"
-                message = "Toutes les sources sont inchangées (304) — édition en cache conservée."
-            elif all_errors:
-                reason = "fetch_error"
-                message = "Aucune source n'a pu être collectée — édition en cache conservée."
-            else:
-                reason = "no_new_items"
-                message = "Aucun nouvel élément détecté — édition en cache conservée."
-
-            _persist_source_cache(db_engine, results, include_ok=not all_errors)
-
-            yield _format_sse("status", {"stage": "skipped", "message": message})
-            yield _format_sse(
-                "done",
-                {"skipped": True, "reason": reason, "briefing": latest_payload},
-            )
-            return
-
-        yield _format_sse(
-            "status",
-            {
-                "stage": "summarizing",
-                "message": "Synthèse IA en cours…",
-                "items_count": len(fresh_items),
-            },
-        )
-
-        try:
-            output = await summarizer.summarize_items(topic_name, fresh_items)
-        except summarizer.SummarizerError as exc:
-            _persist_source_cache(db_engine, results, include_ok=False)
-            yield _format_sse("error", {"code": exc.code, "message": str(exc)})
-            return
-        except Exception:
-            _persist_source_cache(db_engine, results, include_ok=False)
+        if refresh_lock.locked():
             yield _format_sse(
                 "error",
                 {
-                    "code": "internal_error",
-                    "message": "Erreur inattendue lors de la synthèse du briefing.",
+                    "code": "refresh_in_progress",
+                    "message": "Une actualisation est déjà en cours pour ce sujet.",
                 },
             )
             return
 
-        if output is None:
-            _persist_source_cache(db_engine, results, include_ok=True)
+        async with refresh_lock:
             yield _format_sse(
                 "status",
                 {
-                    "stage": "skipped",
-                    "message": "Aucun nouvel élément détecté — édition en cache conservée.",
+                    "stage": "collecting",
+                    "message": "Collecte des sources en cours…",
+                    "total_sources": len(sources),
                 },
             )
+
+            if not sources:
+                yield _format_sse(
+                    "status",
+                    {
+                        "stage": "skipped",
+                        "message": "Aucune source attachée à ce sujet.",
+                    },
+                )
+                yield _format_sse(
+                    "done",
+                    {"skipped": True, "reason": "no_sources", "briefing": latest_payload},
+                )
+                return
+
+            # Fetch all sources concurrently outside any DB session, streaming each completion.
+            results: list[tuple[_SourceSnapshot, fetcher.FetchResult]] = []
+            semaphore = asyncio.Semaphore(max(1, fetcher.DEFAULT_CONCURRENCY))
+
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(fetcher.DEFAULT_TIMEOUT_SECONDS),
+                follow_redirects=False,
+                headers={"User-Agent": fetcher.USER_AGENT},
+            ) as http_client:
+
+                async def _run_one(
+                    snap: _SourceSnapshot,
+                ) -> tuple[_SourceSnapshot, fetcher.FetchResult]:
+                    target = fetcher.SourceTarget(
+                        url=snap.url,
+                        etag=snap.etag,
+                        last_modified=snap.last_modified,
+                    )
+                    async with semaphore:
+                        try:
+                            res = await fetcher.fetch_source(target, client=http_client)
+                        except Exception:
+                            res = fetcher.FetchResult(
+                                source_url=snap.url,
+                                source_type=snap.type,  # type: ignore[arg-type]
+                                status="error",
+                                error="Échec inattendu lors de la collecte de la source.",
+                            )
+                        return snap, res
+
+                tasks = [asyncio.create_task(_run_one(snap)) for snap in sources]
+                for completed in asyncio.as_completed(tasks):
+                    snap, res = await completed
+                    results.append((snap, res))
+                    yield _format_sse(
+                        "source_done",
+                        {
+                            "source_id": snap.id,
+                            "url": snap.url,
+                            "status": res.status,
+                            "items_count": len(res.items),
+                            "error": res.error,
+                        },
+                    )
+
+            # Strict incremental guard: never call Gemini if all sources are 304 or no new items.
+            ordered_results = [res for _, res in sorted(results, key=lambda pair: pair[0].id)]
+            fresh_items = summarizer.collect_new_items(
+                ordered_results,
+                known_urls=known_urls,
+                max_age=fetcher.DEFAULT_MAX_ITEM_AGE,
+            )
+            if not fresh_items:
+                all_not_modified = all(res.status == "not_modified" for _, res in results)
+                all_errors = all(res.status == "error" for _, res in results)
+                if all_not_modified:
+                    reason = "not_modified"
+                    message = (
+                        "Toutes les sources sont inchangées (304) — "
+                        "édition en cache conservée."
+                    )
+                elif all_errors:
+                    reason = "fetch_error"
+                    message = "Aucune source n'a pu être collectée — édition en cache conservée."
+                else:
+                    reason = "no_new_items"
+                    message = "Aucun nouvel élément détecté — édition en cache conservée."
+
+                _persist_source_cache(db_engine, results, include_ok=not all_errors)
+
+                yield _format_sse("status", {"stage": "skipped", "message": message})
+                yield _format_sse(
+                    "done",
+                    {"skipped": True, "reason": reason, "briefing": latest_payload},
+                )
+                return
+
+            yield _format_sse(
+                "status",
+                {
+                    "stage": "summarizing",
+                    "message": "Synthèse IA en cours…",
+                    "items_count": len(fresh_items),
+                },
+            )
+
+            try:
+                output = await summarizer.summarize_items(topic_name, fresh_items)
+            except summarizer.SummarizerError as exc:
+                _persist_source_cache(db_engine, results, include_ok=False)
+                yield _format_sse("error", {"code": exc.code, "message": str(exc)})
+                return
+            except Exception:
+                _persist_source_cache(db_engine, results, include_ok=False)
+                yield _format_sse(
+                    "error",
+                    {
+                        "code": "internal_error",
+                        "message": "Erreur inattendue lors de la synthèse du briefing.",
+                    },
+                )
+                return
+
+            if output is None:
+                _persist_source_cache(db_engine, results, include_ok=True)
+                yield _format_sse(
+                    "status",
+                    {
+                        "stage": "skipped",
+                        "message": "Aucun nouvel élément détecté — édition en cache conservée.",
+                    },
+                )
+                yield _format_sse(
+                    "done",
+                    {"skipped": True, "reason": "no_new_items", "briefing": latest_payload},
+                )
+                return
+
+            saved = _persist_briefing_and_sources(
+                db_engine,
+                topic_id,
+                output,
+                results,
+                seen_urls=[item.url for item in fresh_items],
+            )
+            total_cards = len(saved.cards)
+            for idx, card in enumerate(saved.cards):
+                yield _format_sse(
+                    "card",
+                    {
+                        "index": idx,
+                        "total": total_cards,
+                        "card": card.model_dump(mode="json"),
+                    },
+                )
+
             yield _format_sse(
                 "done",
-                {"skipped": True, "reason": "no_new_items", "briefing": latest_payload},
+                {"skipped": False, "briefing": saved.model_dump(mode="json")},
             )
-            return
-
-        saved = _persist_briefing_and_sources(
-            db_engine,
-            topic_id,
-            output,
-            results,
-            seen_urls=[item.url for item in fresh_items],
-        )
-        total_cards = len(saved.cards)
-        for idx, card in enumerate(saved.cards):
-            yield _format_sse(
-                "card",
-                {
-                    "index": idx,
-                    "total": total_cards,
-                    "card": card.model_dump(mode="json"),
-                },
-            )
-
-        yield _format_sse(
-            "done",
-            {"skipped": False, "briefing": saved.model_dump(mode="json")},
-        )
 
     return StreamingResponse(
         event_stream(),

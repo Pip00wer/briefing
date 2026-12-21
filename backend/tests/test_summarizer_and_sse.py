@@ -1244,3 +1244,139 @@ def test_sse_refresh_persists_and_clears_source_health_errors(
     assert recovered.last_error is None
     assert recovered.last_error_at is None
     assert recovered.last_fetched_at is not None
+
+
+def test_summarizer_retries_429_with_backoff_fallback_and_clean_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from google.genai import errors as genai_errors
+
+    from app.config import get_settings
+
+    item = _sample_item()
+
+    def _err_429(*, message: str = "You exceeded your current quota.") -> genai_errors.ClientError:
+        return genai_errors.ClientError(
+            429,
+            {
+                "error": {
+                    "code": 429,
+                    "message": message,
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            },
+            None,
+        )
+
+    assert summarizer._extract_retry_delay_seconds(RuntimeError("Please retry in 3.5s")) == 3.5
+    assert summarizer._extract_retry_delay_seconds(RuntimeError("retryDelay: '42s'")) == 15.0
+    assert summarizer._is_hard_zero_quota_error(RuntimeError("limit: 0")) is True
+
+    monkeypatch.setattr(summarizer, "RATE_LIMIT_RETRY_DELAYS", (0.0, 0.0))
+
+    try:
+        # 1. Transient 429 without fallback recovers on retry
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        monkeypatch.delenv("GEMINI_FALLBACK_MODEL", raising=False)
+        get_settings.cache_clear()
+
+        def _transient_429_then_ok(*, call_no: int, **_kw: Any) -> Any:
+            if call_no == 1:
+                return _err_429()
+            return SimpleNamespace(text=_sample_output_json(url=item.url))
+
+        transient_client = _FakeGenAIClient(_transient_429_then_ok)
+        ok_res = asyncio.run(summarizer.summarize_items("Tech", [item], client=transient_client))
+        assert ok_res is not None
+        assert len(transient_client.models.calls) == 2
+
+        # 2. Persistent 429 raises clean French error without raw dict dump
+        always_429_client = _FakeGenAIClient(lambda **_kw: _err_429())
+        with pytest.raises(summarizer.SummarizerAPIError) as exc_info:
+            asyncio.run(summarizer.summarize_items("Tech", [item], client=always_429_client))
+        assert len(always_429_client.models.calls) == 3
+        assert exc_info.value.code == "rate_limited"
+        assert "429 RESOURCE_EXHAUSTED" in str(exc_info.value)
+        assert "{'error'" not in str(exc_info.value)
+
+        # 3. Hard zero quota skips retry sleep when no fallback exists
+        zero_client = _FakeGenAIClient(lambda **_kw: _err_429(message="Quota exceeded, limit: 0"))
+        with pytest.raises(summarizer.SummarizerAPIError):
+            asyncio.run(summarizer.summarize_items("Tech", [item], client=zero_client))
+        assert len(zero_client.models.calls) == 1
+
+        # 4. With GEMINI_FALLBACK_MODEL, 429 fails over immediately to fallback, then retries
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite")
+        get_settings.cache_clear()
+
+        def _primary_429_fallback_recovers(*, model: str, call_no: int, **_kw: Any) -> Any:
+            if model == "gemini-3.5-flash-lite":
+                return _err_429()
+            if call_no == 2:
+                return _err_429()
+            return SimpleNamespace(text=_sample_output_json(url=item.url))
+
+        fb_client = _FakeGenAIClient(_primary_429_fallback_recovers)
+        fb_res = asyncio.run(summarizer.summarize_items("Tech", [item], client=fb_client))
+        assert fb_res is not None
+        assert [c["model"] for c in fb_client.models.calls] == [
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.1-flash-lite",
+        ]
+    finally:
+        monkeypatch.delenv("GEMINI_MODEL", raising=False)
+        monkeypatch.delenv("GEMINI_FALLBACK_MODEL", raising=False)
+        get_settings.cache_clear()
+
+
+def test_sse_refresh_rejects_concurrent_refresh_on_same_topic(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from app.routers import briefings as briefings_router
+
+    topic = client.post("/api/topics", json={"name": "Verrou"}).json()
+    client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://example.com/rss.xml"},
+    )
+
+    fetch_calls = 0
+
+    async def _fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal fetch_calls
+        fetch_calls += 1
+        raise AssertionError("Concurrent locked refresh must not fetch")
+
+    monkeypatch.setattr(fetcher, "fetch_source", _fail_if_called)
+
+    lock = briefings_router._get_topic_refresh_lock(topic["id"])
+
+    async def _hold_lock_and_request() -> int:
+        async with lock:
+            resp = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+            assert "déjà en cours" in resp.json()["detail"]
+            return resp.status_code
+
+    status_code = asyncio.run(_hold_lock_and_request())
+    assert status_code == 409
+    assert fetch_calls == 0
+
+    # Once unlocked, refresh proceeds normally
+    async def _ok_304(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="not_modified",
+        )
+
+    monkeypatch.setattr(fetcher, "fetch_source", _ok_304)
+    unlocked_resp = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert unlocked_resp.status_code == 200
+    assert _parse_sse(unlocked_resp.text)[-1][1]["reason"] == "not_modified"

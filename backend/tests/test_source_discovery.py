@@ -359,3 +359,71 @@ def test_discover_sources_uses_minimal_thinking_on_gemini_3_and_retries_400(
         monkeypatch.delenv("GEMINI_MODEL", raising=False)
         monkeypatch.delenv("GEMINI_THINKING_BUDGET", raising=False)
         get_settings.cache_clear()
+
+
+def test_discover_sources_falls_back_when_grounding_hits_429_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google.genai import errors as genai_errors
+
+    monkeypatch.setattr(summarizer, "RATE_LIMIT_RETRY_DELAYS", (0.0, 0.0))
+
+    def _err_429() -> genai_errors.ClientError:
+        return genai_errors.ClientError(
+            429,
+            {
+                "error": {
+                    "code": 429,
+                    "message": "You exceeded your current quota.",
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            },
+            None,
+        )
+
+    def handler(*, config: Any, **_kw: Any) -> Any:
+        if config.tools is not None:
+            return _err_429()
+        assert config.response_mime_type == "application/json"
+        return SimpleNamespace(
+            text=json.dumps(
+                {
+                    "suggestions": [
+                        {
+                            "title": "Python Insider",
+                            "url": "https://blog.python.org/feeds/posts/default",
+                            "description": "Blog officiel Python.",
+                        }
+                    ]
+                }
+            )
+        )
+
+    fake_client = _FakeGenAIClient(handler)
+    suggestions, grounding_used, notice = asyncio.run(
+        discoverer.discover_sources(
+            query="Python",
+            topic_name="Python",
+            client=fake_client,
+            resolver=_mixed_dns,
+        )
+    )
+
+    assert grounding_used is False
+    assert notice is not None
+    assert "quota" in notice.lower()
+    assert [s.url for s in suggestions] == ["https://blog.python.org/feeds/posts/default"]
+
+    # If even the non-grounded retry hits 429, a clean French SummarizerAPIError is raised
+    always_429_client = _FakeGenAIClient(lambda **_kw: _err_429())
+    with pytest.raises(summarizer.SummarizerAPIError) as exc_info:
+        asyncio.run(
+            discoverer.discover_sources(
+                query="Python",
+                topic_name="Python",
+                client=always_429_client,
+                resolver=_mixed_dns,
+            )
+        )
+    assert exc_info.value.code == "rate_limited"
+    assert "{'error'" not in str(exc_info.value)
