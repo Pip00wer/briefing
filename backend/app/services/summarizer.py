@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -24,6 +24,8 @@ MAX_PROMPT_ITEMS = 25
 
 _API_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
 _KEY_PARAM_PATTERN = re.compile(r"(key=)[^&\s\"']+", re.IGNORECASE)
+_GEMINI_3_PLUS_RE = re.compile(r"^gemini-(?:[3-9]|\d{2,})(?:[.\-]|$)")
+_GEMINI_NO_THINKING_RE = re.compile(r"^gemini-(?:1\.|2\.0)(?:[.\-]|$)")
 
 SYSTEM_INSTRUCTION = """\
 Tu es rédacteur en chef d'un journal personnel éphémère lisible en 3 minutes.
@@ -124,6 +126,89 @@ def _is_auth_error(exc: Exception) -> bool:
             "UNAUTHENTICATED",
         )
     )
+
+
+def _is_invalid_argument_error(exc: Exception) -> bool:
+    """Detect Gemini 400 INVALID_ARGUMENT errors."""
+    if getattr(exc, "code", None) == 400:
+        return True
+    if str(getattr(exc, "status", "")).upper() == "INVALID_ARGUMENT":
+        return True
+    return "INVALID_ARGUMENT" in str(exc).upper()
+
+
+def build_thinking_config(
+    model: str,
+    thinking_budget: int | None,
+) -> types.ThinkingConfig | None:
+    """Build a model-compatible ThinkingConfig from a configured token budget.
+
+    Gemini 3+ models reject ``thinking_budget=0`` with 400 INVALID_ARGUMENT;
+    map ``0`` to ``ThinkingLevel.MINIMAL`` for those models while preserving
+    ``thinking_budget`` for Gemini 2.5 and explicit non-zero budgets.
+    """
+    if thinking_budget is None:
+        return None
+    normalized = model.strip().lower().removeprefix("models/")
+    if _GEMINI_NO_THINKING_RE.match(normalized):
+        return None
+    if thinking_budget == 0 and _GEMINI_3_PLUS_RE.match(normalized):
+        return types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)
+    return types.ThinkingConfig(thinking_budget=thinking_budget)
+
+
+def _raise_mapped_gemini_error(exc: Exception, api_key: str | None) -> None:
+    """Translate a Gemini SDK or transport exception into a domain error."""
+    if _is_auth_error(exc):
+        raise SummarizerAuthError("Clé GEMINI_API_KEY invalide ou non autorisée.") from None
+    safe_detail = _sanitize_error_message(str(exc), api_key)
+    if isinstance(exc, genai_errors.APIError):
+        raise SummarizerAPIError(
+            f"Erreur lors de l'appel à Gemini ({safe_detail or 'erreur inconnue'})."
+        ) from None
+    raise SummarizerAPIError(
+        f"Impossible de joindre Gemini ({safe_detail or 'erreur réseau'})."
+    ) from None
+
+
+async def generate_content_safe(
+    active_client: Any,
+    *,
+    model: str,
+    contents: str,
+    config: types.GenerateContentConfig,
+    api_key: str | None,
+    on_before_map_error: Callable[[Exception], None] | None = None,
+) -> Any:
+    """Invoke Gemini generate_content with clean error mapping and thinking_config fallback."""
+    try:
+        return await active_client.aio.models.generate_content(
+            model=model,
+            contents=contents,
+            config=config,
+        )
+    except Exception as exc:
+        if _is_auth_error(exc):
+            raise SummarizerAuthError("Clé GEMINI_API_KEY invalide ou non autorisée.") from None
+        if on_before_map_error is not None:
+            on_before_map_error(exc)
+        if config.thinking_config is not None and _is_invalid_argument_error(exc):
+            fallback_config = config.model_copy(update={"thinking_config": None})
+            try:
+                return await active_client.aio.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=fallback_config,
+                )
+            except Exception as retry_exc:
+                if _is_auth_error(retry_exc):
+                    raise SummarizerAuthError(
+                        "Clé GEMINI_API_KEY invalide ou non autorisée."
+                    ) from None
+                if on_before_map_error is not None:
+                    on_before_map_error(retry_exc)
+                _raise_mapped_gemini_error(retry_exc, api_key)
+        _raise_mapped_gemini_error(exc, api_key)
 
 
 def _resolve_api_key(api_key: str | None) -> str:
@@ -369,11 +454,7 @@ async def summarize_items(
         resolved_key = raw_key.strip() if raw_key else None
         active_client = client
 
-    thinking_config = (
-        types.ThinkingConfig(thinking_budget=settings.gemini_thinking_budget)
-        if settings.gemini_thinking_budget is not None
-        else None
-    )
+    thinking_config = build_thinking_config(resolved_model, settings.gemini_thinking_budget)
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION,
         response_mime_type="application/json",
@@ -387,30 +468,13 @@ async def summarize_items(
     last_validation_error: str | None = None
 
     for attempt in range(attempts):
-        try:
-            response = await active_client.aio.models.generate_content(
-                model=resolved_model,
-                contents=prompt,
-                config=config,
-            )
-        except genai_errors.APIError as exc:
-            if _is_auth_error(exc):
-                raise SummarizerAuthError(
-                    "Clé GEMINI_API_KEY invalide ou non autorisée."
-                ) from None
-            safe_detail = _sanitize_error_message(str(exc), resolved_key)
-            raise SummarizerAPIError(
-                f"Erreur lors de l'appel à Gemini ({safe_detail or 'erreur inconnue'})."
-            ) from None
-        except Exception as exc:
-            if _is_auth_error(exc):
-                raise SummarizerAuthError(
-                    "Clé GEMINI_API_KEY invalide ou non autorisée."
-                ) from None
-            safe_detail = _sanitize_error_message(str(exc), resolved_key)
-            raise SummarizerAPIError(
-                f"Impossible de joindre Gemini ({safe_detail or 'erreur réseau'})."
-            ) from None
+        response = await generate_content_safe(
+            active_client,
+            model=resolved_model,
+            contents=prompt,
+            config=config,
+            api_key=resolved_key,
+        )
 
         try:
             raw_json = _extract_response_text(response)
