@@ -90,3 +90,47 @@ class Briefing(SQLModel, table=True):
     seen_urls_json: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     reading_time_min: int = Field(default=2, ge=1, le=3, nullable=False)
     created_at: datetime = Field(default_factory=utcnow, nullable=False)
+
+
+class AISettings(SQLModel, table=True):
+    """Singleton global AI model selection persisted across restarts."""
+
+    __tablename__ = "ai_settings"
+
+    id: int = Field(default=1, primary_key=True)
+    primary_model: str | None = Field(default=None, max_length=120)
+    fallback_model: str | None = Field(default=None, max_length=120)
+    updated_at: datetime = Field(default_factory=utcnow, nullable=False)
+
+
+class AIModelLimit(SQLModel, table=True):
+    """User-configured optional RPM/TPM/RPD ceilings per Gemini model."""
+
+    __tablename__ = "ai_model_limits"
+
+    model_name: str = Field(primary_key=True, max_length=120)
+    rpm_limit: int | None = Field(default=None)
+    tpm_limit: int | None = Field(default=None)
+    rpd_limit: int | None = Field(default=None)
+    updated_at: datetime = Field(default_factory=utcnow, nullable=False)
+
+
+class AIUsageLog(SQLModel, table=True):
+    """Per-attempt Gemini API usage and error telemetry."""
+
+    __tablename__ = "ai_usage_logs"
+    __table_args__ = (
+        Index("ix_ai_usage_logs_created_at", "created_at"),
+        Index("ix_ai_usage_logs_model_created_at", "model_name", "created_at"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    created_at: datetime = Field(default_factory=utcnow, nullable=False)
+    model_name: str = Field(max_length=120, nullable=False)
+    operation: str = Field(max_length=32, nullable=False)
+    status: str = Field(max_length=32, nullable=False)
+    prompt_tokens: int = Field(default=0, nullable=False)
+    candidates_tokens: int = Field(default=0, nullable=False)
+    thoughts_tokens: int = Field(default=0, nullable=False)
+    total_tokens: int = Field(default=0, nullable=False)
+    error_code: str | None = Field(default=None, max_length=64)

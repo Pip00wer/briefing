@@ -1,5 +1,6 @@
 """Pydantic v2 API schemas and structured Gemini BriefingOutput contract."""
 
+import re
 from datetime import datetime
 from typing import Literal
 
@@ -262,3 +263,86 @@ class PublicTopicBriefingRead(BaseModel):
     slug: str
     sources: list[PublicSourceRead] = Field(default_factory=list)
     briefing: BriefingRead | None = None
+
+
+MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
+
+
+def validate_model_id_value(value: str | None) -> str | None:
+    """Normalize and validate an optional Gemini model identifier."""
+    if value is None:
+        return None
+    cleaned = value.strip().removeprefix("models/")
+    if not cleaned:
+        return None
+    if not MODEL_ID_PATTERN.match(cleaned):
+        raise ValueError("Invalid Gemini model identifier format")
+    return cleaned
+
+
+class AIModelSelectionPayload(BaseModel):
+    """Payload to set or reset the global primary and fallback Gemini models."""
+
+    primary_model: str | None = Field(default=None, max_length=120)
+    fallback_model: str | None = Field(default=None, max_length=120)
+
+    @field_validator("primary_model", "fallback_model")
+    @classmethod
+    def check_model_id(cls, value: str | None) -> str | None:
+        return validate_model_id_value(value)
+
+
+class AIModelLimitsPayload(BaseModel):
+    """Payload to configure optional manual RPM/TPM/RPD limits for a model."""
+
+    rpm_limit: int | None = Field(default=None, ge=1, le=10_000_000)
+    tpm_limit: int | None = Field(default=None, ge=1, le=1_000_000_000)
+    rpd_limit: int | None = Field(default=None, ge=1, le=100_000_000)
+
+
+class AIModelUsageRead(BaseModel):
+    """Aggregated local consumption and recent error counts for a model."""
+
+    rpm_used: int = 0
+    tpm_used: int = 0
+    rpd_used: int = 0
+    total_requests_24h: int = 0
+    total_tokens_24h: int = 0
+    ok_24h: int = 0
+    unavailable_24h: int = 0
+    rate_limited_24h: int = 0
+    error_24h: int = 0
+    last_error_at: datetime | None = None
+    last_error_status: str | None = None
+
+
+class AIModelInfoRead(BaseModel):
+    """Gemini model metadata enriched with user limits and real-time local usage."""
+
+    id: str
+    display_name: str
+    description: str | None = None
+    version: str | None = None
+    input_token_limit: int | None = None
+    output_token_limit: int | None = None
+    thinking_supported: bool = False
+    from_api: bool = True
+    rpm_limit: int | None = None
+    tpm_limit: int | None = None
+    rpd_limit: int | None = None
+    usage: AIModelUsageRead = Field(default_factory=AIModelUsageRead)
+
+
+class AIModelsOverviewRead(BaseModel):
+    """Global AI model selection, available API models, and usage overview."""
+
+    primary_model: str
+    fallback_model: str | None = None
+    configured_primary_model: str | None = None
+    configured_fallback_model: str | None = None
+    env_primary_model: str
+    env_fallback_model: str | None = None
+    list_source: Literal["api", "cache", "fallback"]
+    notice: str | None = None
+    fetched_at: datetime | None = None
+    models: list[AIModelInfoRead] = Field(default_factory=list)

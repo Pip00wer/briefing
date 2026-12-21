@@ -18,7 +18,7 @@ from app.schemas import (
     TopicRead,
     TopicUpdate,
 )
-from app.services import discoverer, summarizer
+from app.services import ai_models, discoverer, summarizer
 from app.utils import build_google_news_rss_url, normalize_source_url, slugify
 
 router = APIRouter(prefix="/topics", tags=["topics"])
@@ -315,8 +315,10 @@ async def discover_topic_sources(
                 .where(TopicSource.topic_id == topic_id)
             ).all()
         )
+        model_selection = ai_models.get_effective_model_selection(session)
 
     effective_query = payload.query or topic_name
+    attempts: list[summarizer.GeminiAttemptLog] = []
 
     try:
         suggestions, grounding_used, notice = await discoverer.discover_sources(
@@ -325,6 +327,9 @@ async def discover_topic_sources(
             lang=payload.lang,
             max_results=payload.max_results,
             existing_urls=attached_urls,
+            model=model_selection.primary_model,
+            fallback_model=model_selection.fallback_model,
+            on_attempt=attempts.append,
         )
     except summarizer.SummarizerConfigError as exc:
         raise HTTPException(
@@ -336,6 +341,9 @@ async def discover_topic_sources(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(exc),
         ) from None
+    finally:
+        if attempts:
+            ai_models.record_usage_attempts(db_engine, "discover", attempts)
 
     return SourceDiscoverResponse(
         query=effective_query,

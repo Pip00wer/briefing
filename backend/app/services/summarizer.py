@@ -7,8 +7,9 @@ import json
 import re
 from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -25,6 +26,69 @@ MAX_PROMPT_ITEMS = 25
 TRANSIENT_RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0)
 RATE_LIMIT_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0)
 MAX_RATE_LIMIT_RETRY_DELAY_SECONDS = 15.0
+UNSET: Any = object()
+
+
+@dataclass(frozen=True)
+class GeminiAttemptLog:
+    """Telemetry captured for a single Gemini generate_content attempt."""
+
+    model_name: str
+    status: Literal["ok", "rate_limited", "unavailable", "error"]
+    prompt_tokens: int = 0
+    candidates_tokens: int = 0
+    thoughts_tokens: int = 0
+    total_tokens: int = 0
+    error_code: str | None = None
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+def _coerce_non_negative_int(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, parsed)
+
+
+def _extract_usage_counts(response: Any) -> tuple[int, int, int, int]:
+    """Extract (prompt, candidates, thoughts, total) token counts from usage_metadata."""
+    metadata = getattr(response, "usage_metadata", None)
+    if metadata is None:
+        return 0, 0, 0, 0
+    prompt_tokens = _coerce_non_negative_int(getattr(metadata, "prompt_token_count", None))
+    candidates_tokens = _coerce_non_negative_int(
+        getattr(metadata, "candidates_token_count", None)
+    )
+    thoughts_tokens = _coerce_non_negative_int(getattr(metadata, "thoughts_token_count", None))
+    total_tokens = _coerce_non_negative_int(getattr(metadata, "total_token_count", None))
+    if total_tokens == 0:
+        total_tokens = prompt_tokens + candidates_tokens + thoughts_tokens
+    return prompt_tokens, candidates_tokens, thoughts_tokens, total_tokens
+
+
+def _classify_attempt_error(
+    exc: Exception,
+) -> tuple[Literal["rate_limited", "unavailable", "error"], str]:
+    """Map an upstream exception to a telemetry status and short error code."""
+    raw_code = getattr(exc, "code", None)
+    if _is_auth_error(exc):
+        return "error", "auth_error"
+    if _is_rate_limit_error(exc):
+        return "rate_limited", "429"
+    upper_msg = str(exc).upper()
+    if (
+        raw_code == 503
+        or "503" in upper_msg
+        or "UNAVAILABLE" in upper_msg
+        or "HIGH DEMAND" in upper_msg
+    ):
+        return "unavailable", "503"
+    if isinstance(raw_code, int):
+        return "error", str(raw_code)
+    return "error", "api_error"
 
 _API_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
 _KEY_PARAM_PATTERN = re.compile(r"(key=)[^&\s\"']+", re.IGNORECASE)
@@ -267,12 +331,17 @@ async def generate_content_safe(
     fallback_model: str | None = None,
     thinking_budget: int | None = None,
     on_before_map_error: Callable[[Exception], None] | None = None,
+    on_attempt: Callable[[GeminiAttemptLog], None] | None = None,
 ) -> Any:
     """Invoke Gemini generate_content with retries, 400 fallback, and optional backup model."""
     candidate_models = [model]
     cleaned_fallback = (fallback_model or "").strip()
     if cleaned_fallback and cleaned_fallback != model:
         candidate_models.append(cleaned_fallback)
+
+    def _emit_attempt(attempt: GeminiAttemptLog) -> None:
+        if on_attempt is not None:
+            on_attempt(attempt)
 
     for model_idx, candidate_model in enumerate(candidate_models):
         candidate_config = (
@@ -288,12 +357,32 @@ async def generate_content_safe(
 
         while True:
             try:
-                return await active_client.aio.models.generate_content(
+                response = await active_client.aio.models.generate_content(
                     model=candidate_model,
                     contents=contents,
                     config=candidate_config,
                 )
+                prompt_tok, cand_tok, thought_tok, total_tok = _extract_usage_counts(response)
+                _emit_attempt(
+                    GeminiAttemptLog(
+                        model_name=candidate_model,
+                        status="ok",
+                        prompt_tokens=prompt_tok,
+                        candidates_tokens=cand_tok,
+                        thoughts_tokens=thought_tok,
+                        total_tokens=total_tok,
+                    )
+                )
+                return response
             except Exception as exc:
+                attempt_status, attempt_code = _classify_attempt_error(exc)
+                _emit_attempt(
+                    GeminiAttemptLog(
+                        model_name=candidate_model,
+                        status=attempt_status,
+                        error_code=attempt_code,
+                    )
+                )
                 if _is_auth_error(exc):
                     raise SummarizerAuthError(
                         "Clé GEMINI_API_KEY invalide ou non autorisée."
@@ -552,9 +641,11 @@ async def summarize_items(
     *,
     api_key: str | None = None,
     model: str | None = None,
+    fallback_model: Any = UNSET,
     client: Any | None = None,
     max_retries: int = MAX_OUTPUT_RETRIES,
     max_items: int | None = MAX_PROMPT_ITEMS,
+    on_attempt: Callable[[GeminiAttemptLog], None] | None = None,
 ) -> BriefingOutput | None:
     """Synthesize FetchedItem entries into a validated BriefingOutput.
 
@@ -573,6 +664,9 @@ async def summarize_items(
 
     settings = get_settings()
     resolved_model = (model or settings.gemini_model).strip()
+    resolved_fallback = (
+        settings.gemini_fallback_model if fallback_model is UNSET else fallback_model
+    )
     if client is None:
         resolved_key: str | None = _resolve_api_key(api_key)
         active_client = _get_client(resolved_key)
@@ -601,8 +695,9 @@ async def summarize_items(
             contents=prompt,
             config=config,
             api_key=resolved_key,
-            fallback_model=settings.gemini_fallback_model,
+            fallback_model=resolved_fallback,
             thinking_budget=settings.gemini_thinking_budget,
+            on_attempt=on_attempt,
         )
 
         try:

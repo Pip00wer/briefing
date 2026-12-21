@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 from urllib.parse import urlparse
 
@@ -247,6 +247,7 @@ async def _call_gemini(
     fallback_model: str | None,
     thinking_budget: int | None,
     allow_grounding_fallback: bool,
+    on_attempt: Callable[[summarizer.GeminiAttemptLog], None] | None = None,
 ) -> Any:
     """Invoke Gemini generate_content and map errors cleanly without leaking secrets."""
 
@@ -263,6 +264,7 @@ async def _call_gemini(
         fallback_model=fallback_model,
         thinking_budget=thinking_budget,
         on_before_map_error=_check_grounding_error,
+        on_attempt=on_attempt,
     )
 
 
@@ -275,8 +277,10 @@ async def discover_sources(
     existing_urls: Iterable[str] = (),
     api_key: str | None = None,
     model: str | None = None,
+    fallback_model: Any = summarizer.UNSET,
     client: Any | None = None,
     resolver: DnsResolver = fetcher._default_dns_resolve,
+    on_attempt: Callable[[summarizer.GeminiAttemptLog], None] | None = None,
 ) -> tuple[list[DiscoveredSource], bool, str | None]:
     """Discover public RSS/Atom/GitHub sources using Gemini + Google Search Grounding.
 
@@ -290,6 +294,9 @@ async def discover_sources(
 
     settings = get_settings()
     resolved_model = (model or settings.gemini_model).strip()
+    resolved_fallback = (
+        settings.gemini_fallback_model if fallback_model is summarizer.UNSET else fallback_model
+    )
     if client is None:
         resolved_key: str | None = summarizer._resolve_api_key(api_key)
         active_client = summarizer._get_client(resolved_key)
@@ -329,9 +336,10 @@ async def discover_sources(
             prompt=prompt,
             config=grounded_config,
             api_key=resolved_key,
-            fallback_model=settings.gemini_fallback_model,
+            fallback_model=resolved_fallback,
             thinking_budget=settings.gemini_thinking_budget,
             allow_grounding_fallback=True,
+            on_attempt=on_attempt,
         )
         candidates_attr = getattr(response, "candidates", None)
         if (
@@ -375,9 +383,10 @@ async def discover_sources(
             prompt=prompt,
             config=fallback_config,
             api_key=resolved_key,
-            fallback_model=settings.gemini_fallback_model,
+            fallback_model=resolved_fallback,
             thinking_budget=settings.gemini_thinking_budget,
             allow_grounding_fallback=False,
+            on_attempt=on_attempt,
         )
 
     try:
