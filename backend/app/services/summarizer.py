@@ -20,6 +20,7 @@ from app.services.fetcher import MAX_ITEM_CHARS, FetchedItem, FetchResult, trunc
 from app.utils import normalize_article_url
 
 MAX_OUTPUT_RETRIES = 1
+MAX_PROMPT_ITEMS = 25
 
 _API_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
 _KEY_PARAM_PATTERN = re.compile(r"(key=)[^&\s\"']+", re.IGNORECASE)
@@ -161,40 +162,84 @@ def _ensure_utc(dt: datetime) -> datetime:
     return dt.astimezone(UTC)
 
 
+def _sort_items_by_freshness(items: Sequence[FetchedItem]) -> list[FetchedItem]:
+    """Return items ordered from newest to oldest, keeping undated items last."""
+    dated = [item for item in items if item.published_at is not None]
+    undated = [item for item in items if item.published_at is None]
+    dated.sort(key=lambda item: _ensure_utc(item.published_at), reverse=True)  # type: ignore[arg-type]
+    return dated + undated
+
+
 def collect_new_items(
     fetch_results: Sequence[FetchResult],
     *,
     known_urls: AbstractSet[str] = frozenset(),
     max_age: timedelta | None = None,
     now: datetime | None = None,
+    max_items: int | None = MAX_PROMPT_ITEMS,
 ) -> list[FetchedItem]:
-    """Return fresh, deduplicated items from ok fetch results not in known_urls."""
+    """Return fresh, deduplicated items sampled round-robin per source and capped.
+
+    Each source's eligible items are sorted newest-first before round-robin selection
+    so high-volume feeds (e.g. Google News) cannot crowd out quieter sources such as
+    weekly newsletters. Selected items are returned sorted by global freshness.
+    """
+    if max_items is not None and max_items <= 0:
+        return []
+
     normalized_known = {norm for raw in known_urls if (norm := normalize_article_url(raw))}
     cutoff: datetime | None = None
     if max_age is not None:
         reference_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
         cutoff = reference_now - max_age
 
-    seen: set[str] = set()
-    fresh: list[FetchedItem] = []
-
-    for result in fetch_results:
+    # Group eligible items per source and sort each source bucket newest-first.
+    per_source_buckets: dict[str, list[FetchedItem]] = {}
+    for idx, result in enumerate(fetch_results):
         if result.status != "ok":
             continue
+        source_key = result.source_url.strip() or f"__source_{idx}"
+        bucket = per_source_buckets.setdefault(source_key, [])
         for item in result.items:
             url = normalize_article_url(item.url)
-            if not url or url in seen or url in normalized_known:
+            if not url or url in normalized_known:
                 continue
             if cutoff is not None and item.published_at is not None:
                 if _ensure_utc(item.published_at) < cutoff:
                     continue
-            seen.add(url)
-            fresh.append(item)
+            bucket.append(item)
 
-    dated = [item for item in fresh if item.published_at is not None]
-    undated = [item for item in fresh if item.published_at is None]
-    dated.sort(key=lambda item: _ensure_utc(item.published_at), reverse=True)  # type: ignore[arg-type]
-    return dated + undated
+    source_queues: list[list[FetchedItem]] = [
+        _sort_items_by_freshness(bucket) for bucket in per_source_buckets.values() if bucket
+    ]
+    if not source_queues:
+        return []
+
+    seen: set[str] = set()
+    selected: list[FetchedItem] = []
+    cursors = [0] * len(source_queues)
+
+    while len(selected) < max_items if max_items is not None else True:
+        progressed = False
+        for queue_idx, queue in enumerate(source_queues):
+            cursor = cursors[queue_idx]
+            while cursor < len(queue):
+                candidate = queue[cursor]
+                cursor += 1
+                url = normalize_article_url(candidate.url)
+                if not url or url in seen:
+                    continue
+                seen.add(url)
+                selected.append(candidate)
+                progressed = True
+                break
+            cursors[queue_idx] = cursor
+            if max_items is not None and len(selected) >= max_items:
+                break
+        if not progressed:
+            break
+
+    return _sort_items_by_freshness(selected)
 
 
 def build_user_prompt(topic_name: str, items: Sequence[FetchedItem]) -> str:
@@ -297,13 +342,21 @@ async def summarize_items(
     model: str | None = None,
     client: Any | None = None,
     max_retries: int = MAX_OUTPUT_RETRIES,
+    max_items: int | None = MAX_PROMPT_ITEMS,
 ) -> BriefingOutput | None:
     """Synthesize FetchedItem entries into a validated BriefingOutput.
 
     Returns ``None`` immediately (without checking the API key or calling Gemini)
     when ``items`` is empty so incremental refreshes incur zero unnecessary cost.
     """
-    if not items:
+    if max_items is not None:
+        if max_items <= 0:
+            return None
+        effective_items = list(items[:max_items])
+    else:
+        effective_items = list(items)
+
+    if not effective_items:
         return None
 
     settings = get_settings()
@@ -328,7 +381,7 @@ async def summarize_items(
         temperature=0.2,
         thinking_config=thinking_config,
     )
-    prompt = build_user_prompt(topic_name, items)
+    prompt = build_user_prompt(topic_name, effective_items)
 
     attempts = max(1, 1 + max(0, max_retries))
     last_validation_error: str | None = None
@@ -362,7 +415,7 @@ async def summarize_items(
         try:
             raw_json = _extract_response_text(response)
             parsed = BriefingOutput.model_validate_json(raw_json)
-            return _reconcile_output(parsed, items)
+            return _reconcile_output(parsed, effective_items)
         except (ValidationError, ValueError) as exc:
             last_validation_error = _sanitize_error_message(str(exc), resolved_key)
             if attempt + 1 < attempts:

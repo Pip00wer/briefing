@@ -1,3 +1,4 @@
+import type { BatchRefreshProgress } from '../lib/batchRefresh'
 import { extractHostname } from '../lib/security'
 import type { SseErrorEvent, SseSourceDoneEvent, SseStatusEvent } from '../types/api'
 
@@ -8,6 +9,42 @@ interface RefreshProgressProps {
   noticeMessage: string | null
   errorEvent: SseErrorEvent | null
   onDismissNotice: () => void
+  batchProgress?: BatchRefreshProgress | null
+  onCancelBatch?: () => void
+}
+
+function SourceEventsList({ sourceEvents }: { sourceEvents: SseSourceDoneEvent[] }) {
+  if (sourceEvents.length === 0) {
+    return null
+  }
+
+  return (
+    <ul className="mt-2.5 space-y-1 border-t pt-2.5 text-xs" style={{ borderColor: 'var(--border-rule)' }}>
+      {sourceEvents.map((src) => {
+        const statusLabel =
+          src.status === 'ok'
+            ? `${src.items_count} élément${src.items_count > 1 ? 's' : ''}`
+            : src.status === 'not_modified'
+              ? 'Inchangée (304)'
+              : src.error || 'Erreur de collecte'
+        return (
+          <li key={src.source_id} className="flex items-center justify-between gap-3">
+            <span className="truncate font-mono text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
+              {extractHostname(src.url)}
+            </span>
+            <span
+              className="shrink-0"
+              style={{
+                color: src.status === 'error' ? 'var(--accent)' : 'var(--ink-muted)',
+              }}
+            >
+              {statusLabel}
+            </span>
+          </li>
+        )
+      })}
+    </ul>
+  )
 }
 
 export function RefreshProgress({
@@ -17,8 +54,12 @@ export function RefreshProgress({
   noticeMessage,
   errorEvent,
   onDismissNotice,
+  batchProgress = null,
+  onCancelBatch,
 }: RefreshProgressProps) {
-  if (!isStreaming && !noticeMessage && !errorEvent) {
+  const isBatchActive = batchProgress !== null
+
+  if (!isStreaming && !isBatchActive && !noticeMessage && !errorEvent) {
     return null
   }
 
@@ -27,11 +68,55 @@ export function RefreshProgress({
       aria-live="polite"
       className="mb-6 rounded-xl border px-4 py-3.5 text-sm"
       style={{
-        borderColor: errorEvent ? 'var(--accent)' : 'var(--border-rule)',
-        backgroundColor: errorEvent ? 'var(--accent-soft)' : 'var(--bg-surface)',
+        borderColor: errorEvent && !isBatchActive ? 'var(--accent)' : 'var(--border-rule)',
+        backgroundColor: errorEvent && !isBatchActive ? 'var(--accent-soft)' : 'var(--bg-surface)',
       }}
     >
-      {errorEvent && (
+      {isBatchActive && batchProgress && (
+        <div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <span
+                className="inline-block h-2 w-2 animate-pulse rounded-full"
+                style={{ backgroundColor: 'var(--accent)' }}
+              />
+              <span className="font-medium">
+                Tout actualiser · {batchProgress.currentTopicName}
+              </span>
+              <span className="text-xs font-medium" style={{ color: 'var(--accent)' }}>
+                {batchProgress.current}/{batchProgress.total}
+              </span>
+            </div>
+
+            {onCancelBatch && (
+              <button
+                type="button"
+                onClick={onCancelBatch}
+                className="text-xs font-medium underline underline-offset-4 cursor-pointer"
+                style={{ color: 'var(--accent)' }}
+              >
+                Annuler la file
+              </button>
+            )}
+          </div>
+
+          {statusEvent && (
+            <p className="mt-1.5 text-xs" style={{ color: 'var(--ink-muted)' }}>
+              {statusEvent.message}
+              {typeof statusEvent.total_sources === 'number' && statusEvent.stage === 'collecting' && (
+                <span>
+                  {' '}
+                  ({sourceEvents.length}/{statusEvent.total_sources})
+                </span>
+              )}
+            </p>
+          )}
+
+          <SourceEventsList sourceEvents={sourceEvents} />
+        </div>
+      )}
+
+      {!isBatchActive && errorEvent && (
         <div className="flex items-start justify-between gap-3">
           <div>
             <p className="font-medium" style={{ color: 'var(--accent)' }}>
@@ -52,7 +137,7 @@ export function RefreshProgress({
         </div>
       )}
 
-      {!errorEvent && isStreaming && statusEvent && (
+      {!isBatchActive && !errorEvent && isStreaming && statusEvent && (
         <div>
           <div className="flex items-center gap-2.5">
             <span
@@ -67,37 +152,11 @@ export function RefreshProgress({
             )}
           </div>
 
-          {sourceEvents.length > 0 && (
-            <ul className="mt-2.5 space-y-1 border-t pt-2.5 text-xs" style={{ borderColor: 'var(--border-rule)' }}>
-              {sourceEvents.map((src) => {
-                const statusLabel =
-                  src.status === 'ok'
-                    ? `${src.items_count} élément${src.items_count > 1 ? 's' : ''}`
-                    : src.status === 'not_modified'
-                      ? 'Inchangée (304)'
-                      : src.error || 'Erreur de collecte'
-                return (
-                  <li key={src.source_id} className="flex items-center justify-between gap-3">
-                    <span className="truncate font-mono text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
-                      {extractHostname(src.url)}
-                    </span>
-                    <span
-                      className="shrink-0"
-                      style={{
-                        color: src.status === 'error' ? 'var(--accent)' : 'var(--ink-muted)',
-                      }}
-                    >
-                      {statusLabel}
-                    </span>
-                  </li>
-                )
-              })}
-            </ul>
-          )}
+          <SourceEventsList sourceEvents={sourceEvents} />
         </div>
       )}
 
-      {!errorEvent && !isStreaming && noticeMessage && (
+      {!isBatchActive && !errorEvent && !isStreaming && noticeMessage && (
         <div className="flex items-center justify-between gap-3">
           <p className="text-xs sm:text-sm" style={{ color: 'var(--ink-secondary)' }}>
             {noticeMessage}
