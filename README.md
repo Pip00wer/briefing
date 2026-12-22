@@ -56,16 +56,19 @@ briefing/
 │   │   ├── main.py            # Entrée FastAPI, lifespan, CORS, /health
 │   │   ├── config.py          # Configuration typée (pydantic-settings)
 │   │   ├── database.py        # Engine SQLite WAL + sessions
-│   │   ├── models.py          # 4 tables ORM
+│   │   ├── models.py          # Tables ORM (themes, topics, sources, briefings, ai_*)
 │   │   ├── schemas.py         # Schémas API + BriefingOutput
 │   │   ├── utils.py           # Slugs et normalisation d'URL
 │   │   ├── services/
+│   │   │   ├── ai_models.py   # Catalogue et télémétrie locale des modèles Gemini
 │   │   │   ├── discoverer.py  # Découverte de sources via Gemini Grounding
 │   │   │   ├── fetcher.py     # Fetch SSRF-safe, ETag, parsing, paywall
-│   │   │   └── summarizer.py  # Gemini + sortie structurée
+│   │   │   └── summarizer.py  # Gemini + sortie structurée (plafond dynamique 1..5 cartes)
 │   │   └── routers/
-│   │       ├── topics.py      # CRUD sujets + sources
-│   │       └── briefings.py   # Cache SWR, historique, refresh SSE, public
+│   │       ├── topics.py      # CRUD sujets/sous-thèmes, réordonnancement + sources
+│   │       ├── themes.py      # CRUD thèmes, édition composée + partage/clonage public
+│   │       ├── briefings.py   # Cache SWR, historique, refresh SSE, public
+│   │       └── models.py      # Sélection primary/fallback Gemini et limites locales
 │   ├── tests/                 # Tests pytest hors-ligne
 │   ├── Dockerfile
 │   └── pyproject.toml
@@ -86,9 +89,10 @@ briefing/
 
 | Table | Rôle |
 | --- | --- |
-| `topics` | Sujet de veille (`slug` unique, `is_public`). |
+| `themes` | Thème éditorial regroupant plusieurs sous-thèmes en édition composée (`slug` unique, `is_public`, `position`). |
+| `topics` | Sujet indépendant ou sous-thème (`theme_id`, `position`, `max_cards` `1..5`, `slug` unique, `is_public`). |
 | `sources` | Cache HTTP partagé entre sujets (`url` unique, `etag`, `last_modified`, `last_error`, `last_error_at`). |
-| `topic_sources` | Liaison N-N sujet ↔ source (`is_private`). |
+| `topic_sources` | Liaison N-N sujet ↔ source (`is_private` masque le flux dans la playlist/clonage public). |
 | `briefings` | Éditions stockées (la plus récente = édition courante). |
 
 ## Démarrage rapide (local)
@@ -190,10 +194,17 @@ Toutes les routes métier sont préfixées par `/api`.
 | Méthode | Route | Description |
 | --- | --- | --- |
 | `GET` | `/health` | État du service et réglages SQLite (`WAL`, `foreign_keys`). |
-| `GET` | `/api/topics` | Liste des sujets avec leur nombre de sources. |
-| `POST` | `/api/topics` | Crée un sujet (slug unique généré). |
+| `GET` | `/api/themes` | Liste ordonnée des thèmes et de leurs sous-thèmes. |
+| `POST` | `/api/themes` | Crée un thème. |
+| `PUT` | `/api/themes/reorder` | Réordonne les thèmes. |
+| `GET` | `/api/themes/{id}` | Édition composée SWR d'un thème (sections + temps de lecture cumulé). |
+| `PATCH` | `/api/themes/{id}` | Renomme un thème, bascule `is_public` (avec cascade optionnelle aux sous-thèmes). |
+| `DELETE` | `/api/themes/{id}` | Supprime un thème (détache ou supprime ses sous-thèmes via `delete_subtopics`). |
+| `GET` | `/api/topics` | Liste des sujets/sous-thèmes avec leur nombre de sources. |
+| `POST` | `/api/topics` | Crée un sujet ou sous-thème (`theme_id`, `max_cards`). |
+| `PUT` | `/api/topics/reorder` | Réordonne les sujets d'un groupe (`theme_id` ou sujets indépendants). |
 | `GET` | `/api/topics/{id}` | Détail d'un sujet et ses sources. |
-| `PATCH` | `/api/topics/{id}` | Renomme un sujet ou bascule `is_public`. |
+| `PATCH` | `/api/topics/{id}` | Renomme un sujet, bascule `is_public`, modifie `theme_id` ou `max_cards`. |
 | `DELETE` | `/api/topics/{id}` | Supprime un sujet (sources partagées conservées). |
 | `POST` | `/api/topics/{id}/sources` | Attache une source RSS/Atom ou GitHub. |
 | `POST` | `/api/topics/{id}/sources/keyword` | Crée et attache un flux Google News RSS à partir d'un mot-clé (`fr`/`en`). |
@@ -203,8 +214,10 @@ Toutes les routes métier sont préfixées par `/api`.
 | `GET` | `/api/topics/{id}/briefing` | Dernière édition en cache (`204` si aucune). |
 | `POST` | `/api/topics/{id}/briefing/refresh` | Collecte + synthèse, flux **SSE**. |
 | `GET` | `/api/topics/{id}/briefings` | Historique paginé (`limit`, `offset`). |
-| `GET` | `/api/public/{slug}` | Sujet public en lecture seule (coût nul). |
+| `GET` | `/api/public/{slug}` | Sujet public en lecture seule (coût nul ; bloqué si son thème parent est privé). |
 | `POST` | `/api/public/{slug}/clone` | Clone un sujet public et ses sources non privées (protégé par `basic_auth` hors `localhost`). |
+| `GET` | `/api/public/themes/{slug}` | Thème public composé en lecture seule (`/p/theme/{slug}`, sous-thèmes publics uniquement). |
+| `POST` | `/api/public/themes/{slug}/clone` | Clone un thème public, ses sous-thèmes publics et leurs sources non privées. |
 
 ### Événements SSE de `refresh`
 

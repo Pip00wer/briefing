@@ -8,6 +8,7 @@ interface BriefingViewProps {
   streamingCards?: BriefingCard[]
   isStreaming?: boolean
   isArchived?: boolean
+  embedded?: boolean
   onReturnToLatest?: () => void
 }
 
@@ -17,6 +18,7 @@ export function BriefingView({
   streamingCards = [],
   isStreaming = false,
   isArchived = false,
+  embedded = false,
   onReturnToLatest,
 }: BriefingViewProps) {
   const showStreamingCards = isStreaming && streamingCards.length > 0
@@ -25,16 +27,22 @@ export function BriefingView({
   if (!briefing && !showStreamingCards) {
     return (
       <section
-        className="rounded-xl border px-6 py-12 text-center"
-        style={{
-          borderColor: 'var(--border-rule)',
-          backgroundColor: 'var(--bg-surface)',
-        }}
+        className={embedded ? 'px-5 py-7 text-center' : 'rounded-xl border px-6 py-12 text-center'}
+        style={
+          embedded
+            ? undefined
+            : {
+                borderColor: 'var(--border-rule)',
+                backgroundColor: 'var(--bg-surface)',
+              }
+        }
       >
-        <p className="font-editorial text-xl font-medium">Aucune édition publiée pour « {topicName} »</p>
+        <p className="font-editorial text-lg font-medium sm:text-xl">
+          Aucune édition publiée pour « {topicName} »
+        </p>
         <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed" style={{ color: 'var(--ink-muted)' }}>
           Ajoutez une ou plusieurs sources publiques (flux RSS/Atom ou dépôt GitHub), puis lancez une
-          actualisation pour composer votre première édition en 3 minutes.
+          actualisation pour composer votre première édition.
         </p>
       </section>
     )
@@ -42,11 +50,19 @@ export function BriefingView({
 
   return (
     <section
-      className="rounded-xl border px-5 py-6 sm:px-8 sm:py-8"
-      style={{
-        borderColor: 'var(--border-rule)',
-        backgroundColor: 'var(--bg-surface)',
-      }}
+      className={
+        embedded
+          ? 'px-5 py-5 sm:px-7 sm:py-6'
+          : 'rounded-xl border px-5 py-6 sm:px-8 sm:py-8'
+      }
+      style={
+        embedded
+          ? undefined
+          : {
+              borderColor: 'var(--border-rule)',
+              backgroundColor: 'var(--bg-surface)',
+            }
+      }
     >
       {isArchived && briefing && (
         <div

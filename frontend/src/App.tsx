@@ -1,14 +1,26 @@
 import { useCallback, useEffect, useState } from 'react'
-import { MoonIcon, SlidersIcon, SunIcon } from './components/Icons'
+import { MoonIcon, SidebarIcon, SlidersIcon, SunIcon } from './components/Icons'
 import { ModelsPanel } from './components/ModelsPanel'
 import { PublicBriefingPage } from './components/PublicBriefingPage'
-import { ACTIVE_TOPIC_STORAGE_KEY, TopicWorkspace } from './components/TopicWorkspace'
+import { PublicThemePage } from './components/PublicThemePage'
+import { TopicWorkspace } from './components/TopicWorkspace'
 import { getModelsOverview } from './lib/api'
-import type { AIModelsOverviewRead, TopicDetailRead } from './types/api'
+import { parsePublicRoute } from './lib/publicRoutes'
+import { saveSelection } from './lib/workspaceSelection'
+import type { AIModelsOverviewRead, ThemeRead, TopicDetailRead } from './types/api'
 
 type Theme = 'light' | 'dark'
 
 const THEME_STORAGE_KEY = 'briefing-theme'
+const SIDEBAR_COLLAPSED_STORAGE_KEY = 'briefing-sidebar-collapsed'
+
+function getInitialSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
 
 function getInitialTheme(): Theme {
   try {
@@ -25,27 +37,20 @@ function getInitialTheme(): Theme {
   return 'light'
 }
 
-function parsePublicSlug(pathname: string): string | null {
-  const match = pathname.match(/^\/p\/([^/]+)\/?$/)
-  if (!match) return null
-  try {
-    return decodeURIComponent(match[1])
-  } catch {
-    return match[1]
-  }
-}
-
 export default function App() {
   const [pathname, setPathname] = useState(() => window.location.pathname)
   const [theme, setTheme] = useState<Theme>(getInitialTheme)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(getInitialSidebarCollapsed)
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false)
   const [showModels, setShowModels] = useState(false)
   const [activeModelId, setActiveModelId] = useState<string | null>(null)
   const [clonedRedirect, setClonedRedirect] = useState<{
-    topicId: number
+    topicId?: number
+    themeId?: number
     message: string
   } | null>(null)
 
-  const publicSlug = parsePublicSlug(pathname)
+  const publicRoute = parsePublicRoute(pathname)
 
   useEffect(() => {
     const root = document.documentElement
@@ -62,6 +67,14 @@ export default function App() {
   }, [theme])
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, String(sidebarCollapsed))
+    } catch {
+      // Ignore storage access errors
+    }
+  }, [sidebarCollapsed])
+
+  useEffect(() => {
     const onPopState = () => {
       setPathname(window.location.pathname)
     }
@@ -70,7 +83,7 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    if (publicSlug) return
+    if (publicRoute) return
     let active = true
     getModelsOverview(false)
       .then((data) => {
@@ -84,7 +97,7 @@ export default function App() {
     return () => {
       active = false
     }
-  }, [publicSlug])
+  }, [publicRoute])
 
   const navigateTo = (targetPath: string) => {
     setShowModels(false)
@@ -103,11 +116,7 @@ export default function App() {
   }, [])
 
   const handleTopicCloned = (cloned: TopicDetailRead) => {
-    try {
-      window.localStorage.setItem(ACTIVE_TOPIC_STORAGE_KEY, String(cloned.id))
-    } catch {
-      // Ignore storage access errors
-    }
+    saveSelection({ kind: 'topic', id: cloned.id })
     const sourceLabel =
       cloned.source_count === 0
         ? 'aucune source publique'
@@ -119,32 +128,86 @@ export default function App() {
     navigateTo('/')
   }
 
+  const handleThemeCloned = (cloned: ThemeRead) => {
+    saveSelection({ kind: 'theme', id: cloned.id })
+    const subtopicLabel =
+      cloned.topic_count === 0
+        ? 'aucun sous-thème public'
+        : `${cloned.topic_count} sous-thème${cloned.topic_count > 1 ? 's' : ''} public${cloned.topic_count > 1 ? 's' : ''}`
+    setClonedRedirect({
+      themeId: cloned.id,
+      message: `Thème « ${cloned.name} » cloné (${subtopicLabel}).`,
+    })
+    navigateTo('/')
+  }
+
+  const isWorkspaceView = !publicRoute && !showModels
+
   return (
     <div className="min-h-screen px-4 py-6 sm:px-6 sm:py-10">
-      <div className="mx-auto max-w-3xl">
+      <div className={`mx-auto ${isWorkspaceView ? 'max-w-6xl' : 'max-w-3xl'}`}>
         {/* Editorial Masthead */}
         <header
           className="mb-7 flex items-center justify-between gap-4 border-b-2 pb-4"
           style={{ borderColor: 'var(--ink-primary)' }}
         >
-          <button
-            type="button"
-            onClick={() => navigateTo('/')}
-            className="text-left cursor-pointer"
-          >
-            <span className="font-editorial block text-2xl font-bold tracking-tight sm:text-3xl">
-              Briefing Personnel
-            </span>
-            <span
-              className="block text-xs tracking-wide uppercase"
-              style={{ color: 'var(--ink-muted)' }}
+          <div className="flex items-center gap-3">
+            {isWorkspaceView && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setMobileSidebarOpen((prev) => !prev)}
+                  aria-expanded={mobileSidebarOpen}
+                  aria-label="Ouvrir le menu des rubriques"
+                  title="Rubriques"
+                  className="inline-flex items-center justify-center rounded-lg border p-2 transition-colors lg:hidden cursor-pointer"
+                  style={{
+                    borderColor: mobileSidebarOpen ? 'var(--accent)' : 'var(--border-rule)',
+                    backgroundColor: mobileSidebarOpen ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                    color: mobileSidebarOpen ? 'var(--accent)' : 'var(--ink-secondary)',
+                  }}
+                >
+                  <SidebarIcon className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSidebarCollapsed((prev) => !prev)}
+                  aria-pressed={!sidebarCollapsed}
+                  aria-label={
+                    sidebarCollapsed ? 'Afficher la barre latérale' : 'Masquer la barre latérale'
+                  }
+                  title={sidebarCollapsed ? 'Afficher le sommaire' : 'Masquer le sommaire'}
+                  className="hidden items-center justify-center rounded-lg border p-2 transition-colors lg:inline-flex cursor-pointer"
+                  style={{
+                    borderColor: !sidebarCollapsed ? 'var(--border-rule)' : 'var(--accent)',
+                    backgroundColor: sidebarCollapsed ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                    color: sidebarCollapsed ? 'var(--accent)' : 'var(--ink-secondary)',
+                  }}
+                >
+                  <SidebarIcon className="h-4 w-4" />
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => navigateTo('/')}
+              className="text-left cursor-pointer"
             >
-              Édition éphémère · Lecture en 3 minutes
-            </span>
-          </button>
+              <span className="font-editorial block text-2xl font-bold tracking-tight sm:text-3xl">
+                Briefing Personnel
+              </span>
+              <span
+                className="block text-xs tracking-wide uppercase"
+                style={{ color: 'var(--ink-muted)' }}
+              >
+                Édition éphémère · Lecture en 3 minutes
+              </span>
+            </button>
+          </div>
 
           <div className="flex items-center gap-2">
-            {!publicSlug && (
+            {!publicRoute && (
               <button
                 type="button"
                 onClick={() => setShowModels((prev) => !prev)}
@@ -205,9 +268,15 @@ export default function App() {
         </header>
 
         <main>
-          {publicSlug ? (
+          {publicRoute?.kind === 'theme' ? (
+            <PublicThemePage
+              slug={publicRoute.slug}
+              onNavigateHome={() => navigateTo('/')}
+              onThemeCloned={handleThemeCloned}
+            />
+          ) : publicRoute?.kind === 'topic' ? (
             <PublicBriefingPage
-              slug={publicSlug}
+              slug={publicRoute.slug}
               onNavigateHome={() => navigateTo('/')}
               onTopicCloned={handleTopicCloned}
             />
@@ -222,9 +291,16 @@ export default function App() {
               <div className={showModels ? 'hidden' : undefined}>
                 <TopicWorkspace
                   onOpenPublicSlug={(slug) => navigateTo(`/p/${encodeURIComponent(slug)}`)}
+                  onOpenPublicThemeSlug={(slug) =>
+                    navigateTo(`/p/theme/${encodeURIComponent(slug)}`)
+                  }
                   initialTopicId={clonedRedirect?.topicId ?? null}
+                  initialThemeId={clonedRedirect?.themeId ?? null}
                   initialNotice={clonedRedirect?.message ?? null}
                   onConsumeInitialSelection={clearClonedRedirect}
+                  sidebarCollapsed={sidebarCollapsed}
+                  mobileSidebarOpen={mobileSidebarOpen}
+                  onCloseMobileSidebar={() => setMobileSidebarOpen(false)}
                 />
               </div>
             </>

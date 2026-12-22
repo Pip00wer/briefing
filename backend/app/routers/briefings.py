@@ -11,13 +11,22 @@ import httpx
 from fastapi import APIRouter, Body, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import TypeAdapter
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.engine import Engine
-from sqlmodel import Session, select
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session, SQLModel, select
 
 from app.database import EngineDep, SessionDep
-from app.models import Briefing, Source, Topic, TopicSource
-from app.routers.topics import generate_unique_slug, to_source_read
+from app.models import Briefing, Source, Theme, Topic, TopicSource
+from app.routers.topics import (
+    MAX_SLUG_COMMIT_RETRIES,
+    generate_unique_slug,
+    get_topic_refresh_lock,
+    next_topic_position,
+    to_source_read,
+    to_topic_detail_read,
+    topic_refresh_locks,
+)
 from app.schemas import (
     BriefingCard,
     BriefingHistoryResponse,
@@ -36,15 +45,8 @@ router = APIRouter(tags=["briefings"])
 _CARDS_ADAPTER = TypeAdapter(list[BriefingCard])
 _URLS_ADAPTER = TypeAdapter(list[str])
 DEFAULT_KNOWN_URLS_EDITIONS = 10
-_topic_refresh_locks: dict[int, asyncio.Lock] = {}
-
-
-def _get_topic_refresh_lock(topic_id: int) -> asyncio.Lock:
-    lock = _topic_refresh_locks.get(topic_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _topic_refresh_locks[topic_id] = lock
-    return lock
+_topic_refresh_locks = topic_refresh_locks
+_get_topic_refresh_lock = get_topic_refresh_lock
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,11 @@ def _serialize_briefing(row: Briefing) -> BriefingRead:
     )
 
 
+def serialize_briefing(row: Briefing) -> BriefingRead:
+    """Public alias used by sibling routers (themes) to serialize a briefing row."""
+    return _serialize_briefing(row)
+
+
 def _get_recent_briefings(
     session: Session,
     topic_id: int,
@@ -94,6 +101,39 @@ def _get_recent_briefings(
 def _get_latest_briefing(session: Session, topic_id: int) -> Briefing | None:
     rows = _get_recent_briefings(session, topic_id, limit=1)
     return rows[0] if rows else None
+
+
+def get_latest_briefing(session: Session, topic_id: int) -> Briefing | None:
+    """Public alias used by sibling routers (themes) to read the current edition."""
+    return _get_latest_briefing(session, topic_id)
+
+
+def get_latest_briefings_map(
+    session: Session,
+    topic_ids: Sequence[int],
+) -> dict[int, Briefing]:
+    """Return the latest Briefing row per topic_id in a single SQL query."""
+    if not topic_ids:
+        return {}
+    ranked = (
+        select(
+            Briefing.id.label("briefing_id"),  # type: ignore[union-attr]
+            func.row_number()
+            .over(
+                partition_by=Briefing.topic_id,
+                order_by=(Briefing.created_at.desc(), Briefing.id.desc()),  # type: ignore[union-attr]
+            )
+            .label("rn"),
+        )
+        .where(Briefing.topic_id.in_(topic_ids))  # type: ignore[attr-defined]
+        .subquery()
+    )
+    rows = session.exec(
+        select(Briefing)
+        .join(ranked, Briefing.id == ranked.c.briefing_id)
+        .where(ranked.c.rn == 1)
+    ).all()
+    return {row.topic_id: row for row in rows}
 
 
 def _extract_known_urls(briefings: Sequence[Briefing]) -> set[str]:
@@ -176,8 +216,11 @@ def _persist_briefing_and_sources(
     results: list[tuple[_SourceSnapshot, fetcher.FetchResult]],
     *,
     seen_urls: Sequence[str] = (),
-) -> BriefingRead:
-    """Open a short write session to save a new Briefing and update source cache headers."""
+) -> BriefingRead | None:
+    """Open a short write session to save a new Briefing and update source cache headers.
+
+    Returns ``None`` if the target topic was deleted while synthesis was in flight.
+    """
     cards_json = json.dumps(
         [card.model_dump(mode="json") for card in output.cards],
         ensure_ascii=False,
@@ -187,6 +230,10 @@ def _persist_briefing_and_sources(
     )
     seen_urls_json = json.dumps(normalized_seen, ensure_ascii=False)
     with Session(db_engine) as session:
+        _apply_source_updates(session, results, include_ok=True)
+        if session.get(Topic, topic_id) is None:
+            session.commit()
+            return None
         row = Briefing(
             topic_id=topic_id,
             overview=output.overview,
@@ -195,7 +242,6 @@ def _persist_briefing_and_sources(
             reading_time_min=output.reading_time_min,
         )
         session.add(row)
-        _apply_source_updates(session, results, include_ok=True)
         session.commit()
         session.refresh(row)
         return _serialize_briefing(row)
@@ -234,6 +280,7 @@ async def refresh_topic_briefing(
         if topic is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Topic not found")
         topic_name = topic.name
+        topic_max_cards = topic.max_cards
 
         source_rows = session.exec(
             select(Source)
@@ -393,6 +440,7 @@ async def refresh_topic_briefing(
                     fresh_items,
                     model=model_selection.primary_model,
                     fallback_model=model_selection.fallback_model,
+                    max_cards=topic_max_cards,
                     on_attempt=attempts.append,
                 )
             except summarizer.SummarizerError as exc:
@@ -436,6 +484,15 @@ async def refresh_topic_briefing(
                 results,
                 seen_urls=[item.url for item in fresh_items],
             )
+            if saved is None:
+                yield _format_sse(
+                    "error",
+                    {
+                        "code": "topic_deleted",
+                        "message": "Ce sujet a été supprimé pendant l'actualisation.",
+                    },
+                )
+                return
             total_cards = len(saved.cards)
             for idx, card in enumerate(saved.cards):
                 yield _format_sse(
@@ -496,15 +553,23 @@ _COPY_SUFFIX_RE = re.compile(r"\s*\(copie(?:\s+\d+)?\)$", re.IGNORECASE)
 _TOPIC_NAME_MAX_LENGTH = 120
 
 
-def _topic_name_exists(session: Session, name: str) -> bool:
-    stmt = select(Topic.id).where(func.lower(Topic.name) == name.lower())
+def _name_exists(session: Session, model: type[SQLModel], name: str) -> bool:
+    name_col: Any = model.name  # type: ignore[attr-defined]
+    id_col: Any = model.id  # type: ignore[attr-defined]
+    stmt = select(id_col).where(func.lower(name_col) == name.lower())
     return session.exec(stmt).first() is not None
 
 
-def _generate_unique_topic_name(session: Session, desired_name: str) -> str:
-    """Return a unique topic name, appending ' (copie)' or ' (copie N)' on collision."""
-    cleaned = desired_name.strip()[:_TOPIC_NAME_MAX_LENGTH] or "Sujet"
-    if not _topic_name_exists(session, cleaned):
+def generate_unique_copy_name(
+    session: Session,
+    model: type[SQLModel],
+    desired_name: str,
+    *,
+    fallback: str = "Sujet",
+) -> str:
+    """Return a unique name for ``model``, appending ' (copie)' or ' (copie N)' on collision."""
+    cleaned = desired_name.strip()[:_TOPIC_NAME_MAX_LENGTH] or fallback
+    if not _name_exists(session, model, cleaned):
         return cleaned
 
     base = _COPY_SUFFIX_RE.sub("", cleaned).strip() or cleaned
@@ -512,17 +577,29 @@ def _generate_unique_topic_name(session: Session, desired_name: str) -> str:
     index = 2
     while True:
         max_base_len = _TOPIC_NAME_MAX_LENGTH - len(suffix)
-        truncated_base = base[:max_base_len].rstrip() or "Sujet"
+        truncated_base = base[:max_base_len].rstrip() or fallback
         candidate = f"{truncated_base}{suffix}"
-        if not _topic_name_exists(session, candidate):
+        if not _name_exists(session, model, candidate):
             return candidate
         suffix = f" (copie {index})"
         index += 1
 
 
+def _generate_unique_topic_name(session: Session, desired_name: str) -> str:
+    """Return a unique topic name, appending ' (copie)' or ' (copie N)' on collision."""
+    return generate_unique_copy_name(session, Topic, desired_name, fallback="Sujet")
+
+
 def _get_public_topic_or_404(session: Session, slug: str) -> Topic:
+    """Return a public topic, rejecting subtopics whose parent theme is private."""
     topic = session.exec(
-        select(Topic).where(Topic.slug == slug, Topic.is_public.is_(True))  # type: ignore[union-attr]
+        select(Topic)
+        .outerjoin(Theme, Topic.theme_id == Theme.id)
+        .where(
+            Topic.slug == slug,
+            Topic.is_public.is_(True),  # type: ignore[union-attr]
+            or_(Topic.theme_id.is_(None), Theme.is_public.is_(True)),  # type: ignore[union-attr]
+        )
     ).first()
     if topic is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Public topic not found")
@@ -543,6 +620,42 @@ def _get_public_topic_sources(session: Session, topic_id: int) -> list[Source]:
     )
 
 
+def get_public_topic_sources(session: Session, topic_id: int) -> list[Source]:
+    """Public alias used by sibling routers (themes) to list non-private sources."""
+    return _get_public_topic_sources(session, topic_id)
+
+
+def get_public_topics_sources_map(
+    session: Session,
+    topic_ids: Sequence[int],
+) -> dict[int, list[Source]]:
+    """Batch-load non-private sources for multiple topics in a single SQL query."""
+    if not topic_ids:
+        return {}
+    rows = session.exec(
+        select(TopicSource.topic_id, Source)
+        .join(Source, TopicSource.source_id == Source.id)
+        .where(
+            TopicSource.topic_id.in_(topic_ids),  # type: ignore[attr-defined]
+            TopicSource.is_private.is_(False),  # type: ignore[union-attr]
+        )
+        .order_by(Source.id)
+    ).all()
+    grouped: dict[int, list[Source]] = {tid: [] for tid in topic_ids}
+    for tid, src in rows:
+        grouped.setdefault(tid, []).append(src)
+    return grouped
+
+
+def to_public_source_read(src: Source) -> PublicSourceRead:
+    return PublicSourceRead(
+        id=src.id,  # type: ignore[arg-type]
+        url=src.url,
+        type=src.type,  # type: ignore[arg-type]
+        title=src.title,
+    )
+
+
 @router.get("/public/{slug}", response_model=PublicTopicBriefingRead)
 def get_public_topic_briefing(
     slug: str,
@@ -556,15 +669,7 @@ def get_public_topic_briefing(
     return PublicTopicBriefingRead(
         name=topic.name,
         slug=topic.slug,
-        sources=[
-            PublicSourceRead(
-                id=src.id,  # type: ignore[arg-type]
-                url=src.url,
-                type=src.type,  # type: ignore[arg-type]
-                title=src.title,
-            )
-            for src in source_rows
-        ],
+        sources=[to_public_source_read(src) for src in source_rows],
         briefing=_serialize_briefing(latest) if latest is not None else None,
     )
 
@@ -592,35 +697,38 @@ def clone_public_topic(
         if payload is not None and payload.name is not None
         else source_topic.name
     )
-    cloned_name = _generate_unique_topic_name(session, desired_name)
-    cloned_slug = generate_unique_slug(session, cloned_name)
 
-    cloned_topic = Topic(
-        name=cloned_name,
-        slug=cloned_slug,
-        is_public=False,
-    )
-    session.add(cloned_topic)
-    session.flush()
+    for attempt in range(MAX_SLUG_COMMIT_RETRIES):
+        cloned_name = _generate_unique_topic_name(session, desired_name)
+        cloned_slug = generate_unique_slug(session, cloned_name)
 
-    for src in public_sources:
-        session.add(
-            TopicSource(
-                topic_id=cloned_topic.id,  # type: ignore[arg-type]
-                source_id=src.id,  # type: ignore[arg-type]
-                is_private=False,
-            )
+        cloned_topic = Topic(
+            name=cloned_name,
+            slug=cloned_slug,
+            is_public=False,
+            theme_id=None,
+            position=next_topic_position(session, None),
+            max_cards=source_topic.max_cards,
         )
-
-    session.commit()
-    session.refresh(cloned_topic)
-
-    return TopicDetailRead(
-        id=cloned_topic.id,  # type: ignore[arg-type]
-        name=cloned_topic.name,
-        slug=cloned_topic.slug,
-        is_public=cloned_topic.is_public,
-        source_count=len(public_sources),
-        created_at=cloned_topic.created_at,
-        sources=[to_source_read(src, is_private=False) for src in public_sources],
-    )
+        session.add(cloned_topic)
+        try:
+            session.flush()
+            for src in public_sources:
+                session.add(
+                    TopicSource(
+                        topic_id=cloned_topic.id,  # type: ignore[arg-type]
+                        source_id=src.id,  # type: ignore[arg-type]
+                        is_private=False,
+                    )
+                )
+            session.commit()
+            session.refresh(cloned_topic)
+            return to_topic_detail_read(
+                cloned_topic,
+                sources=[to_source_read(src, is_private=False) for src in public_sources],
+            )
+        except IntegrityError:
+            session.rollback()
+            if attempt + 1 >= MAX_SLUG_COMMIT_RETRIES:
+                raise
+    raise RuntimeError("Unreachable")

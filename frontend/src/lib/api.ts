@@ -4,6 +4,7 @@ import type {
   AIModelsOverviewRead,
   BriefingHistoryResponse,
   BriefingRead,
+  PublicThemeBriefingRead,
   PublicTopicBriefingRead,
   SourceAttachPayload,
   SourceDiscoverPayload,
@@ -11,10 +12,17 @@ import type {
   SourceKeywordAttachPayload,
   SourceRead,
   SourceUpdatePayload,
+  ThemeClonePayload,
+  ThemeCreatePayload,
+  ThemeDetailRead,
+  ThemeRead,
+  ThemesReorderPayload,
+  ThemeUpdatePayload,
   TopicClonePayload,
   TopicCreatePayload,
   TopicDetailRead,
   TopicRead,
+  TopicsReorderPayload,
   TopicUpdatePayload,
 } from '../types/api'
 
@@ -113,6 +121,52 @@ export async function deleteTopic(topicId: number): Promise<void> {
   })
 }
 
+export async function reorderTopics(payload: TopicsReorderPayload): Promise<TopicRead[]> {
+  return requestJson<TopicRead[]>('/api/topics/reorder', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function listThemes(): Promise<ThemeRead[]> {
+  return requestJson<ThemeRead[]>('/api/themes')
+}
+
+export async function createTheme(payload: ThemeCreatePayload): Promise<ThemeRead> {
+  return requestJson<ThemeRead>('/api/themes', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function getTheme(themeId: number): Promise<ThemeDetailRead> {
+  return requestJson<ThemeDetailRead>(`/api/themes/${themeId}`)
+}
+
+export async function updateTheme(
+  themeId: number,
+  payload: ThemeUpdatePayload,
+): Promise<ThemeRead> {
+  return requestJson<ThemeRead>(`/api/themes/${themeId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function deleteTheme(themeId: number, deleteSubtopics = false): Promise<void> {
+  const query = deleteSubtopics ? '?delete_subtopics=true' : ''
+  return requestVoid(`/api/themes/${themeId}${query}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function reorderThemes(payload: ThemesReorderPayload): Promise<ThemeRead[]> {
+  return requestJson<ThemeRead[]>('/api/themes/reorder', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
 export async function attachSource(
   topicId: number,
   payload: SourceAttachPayload,
@@ -190,6 +244,20 @@ export async function clonePublicTopic(
   payload?: TopicClonePayload,
 ): Promise<TopicDetailRead> {
   return requestJson<TopicDetailRead>(`/api/public/${encodeURIComponent(slug)}/clone`, {
+    method: 'POST',
+    body: JSON.stringify(payload ?? {}),
+  })
+}
+
+export async function getPublicThemeBriefing(slug: string): Promise<PublicThemeBriefingRead> {
+  return requestJson<PublicThemeBriefingRead>(`/api/public/themes/${encodeURIComponent(slug)}`)
+}
+
+export async function clonePublicTheme(
+  slug: string,
+  payload?: ThemeClonePayload,
+): Promise<ThemeRead> {
+  return requestJson<ThemeRead>(`/api/public/themes/${encodeURIComponent(slug)}/clone`, {
     method: 'POST',
     body: JSON.stringify(payload ?? {}),
   })

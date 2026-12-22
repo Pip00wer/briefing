@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 from app.config import get_settings
 from app.database import SessionDep, init_db
-from app.routers import briefings, models, topics
+from app.routers import briefings, models, themes, topics
 
 settings = get_settings()
 
@@ -36,6 +36,7 @@ app.add_middleware(
 )
 
 app.include_router(topics.router, prefix="/api")
+app.include_router(themes.router, prefix="/api")
 app.include_router(briefings.router, prefix="/api")
 app.include_router(models.router, prefix="/api")
 

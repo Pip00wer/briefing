@@ -1,4 +1,4 @@
-"""SQLModel ORM models for the 4 core tables."""
+"""SQLModel ORM models for the core briefing tables (themes, topics, sources, briefings)."""
 
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -19,8 +19,25 @@ class SourceType(StrEnum):
     GITHUB_RELEASE = "github_release"
 
 
+DEFAULT_TOPIC_MAX_CARDS = 5
+DEFAULT_SUBTOPIC_MAX_CARDS = 3
+
+
+class Theme(SQLModel, table=True):
+    """Editorial theme grouping several subtopics into a composed edition (no own LLM call)."""
+
+    __tablename__ = "themes"
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = Field(max_length=120, nullable=False)
+    slug: str = Field(max_length=140, unique=True, index=True, nullable=False)
+    is_public: bool = Field(default=False, nullable=False)
+    position: int = Field(default=0, nullable=False)
+    created_at: datetime = Field(default_factory=utcnow, nullable=False)
+
+
 class Topic(SQLModel, table=True):
-    """A user-curated briefing topic (optionally shared as a read-only playlist)."""
+    """A user-curated briefing topic, standalone or attached to a theme as a subtopic."""
 
     __tablename__ = "topics"
 
@@ -29,6 +46,17 @@ class Topic(SQLModel, table=True):
     slug: str = Field(max_length=140, unique=True, index=True, nullable=False)
     is_public: bool = Field(default=False, nullable=False)
     created_at: datetime = Field(default_factory=utcnow, nullable=False)
+    theme_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            Integer,
+            ForeignKey("themes.id", ondelete="SET NULL"),
+            nullable=True,
+            index=True,
+        ),
+    )
+    position: int = Field(default=0, nullable=False)
+    max_cards: int = Field(default=DEFAULT_TOPIC_MAX_CARDS, ge=1, le=5, nullable=False)
 
 
 class Source(SQLModel, table=True):
