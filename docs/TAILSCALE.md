@@ -95,10 +95,10 @@ Ouvrez ensuite **`https://briefing.mon-tailnet.ts.net`** depuis votre téléphon
    TS_EXTRA_ARGS=--advertise-tags=tag:briefing
    ```
 
-   Puis relancez uniquement le sidecar :
+   Puis recréez le sidecar **et** `caddy` (indispensable car `caddy` partage le namespace réseau de `tailscale` via `network_mode: "service:tailscale"` ; recréer `tailscale` seul laisserait `caddy` sur l'ancien namespace et provoquerait des erreurs `connection refused` vers `127.0.0.1:8080`) :
 
    ```bash
-   docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d tailscale
+   docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d --force-recreate tailscale caddy
    ```
 
    *(Pour éviter que la machine ne se déconnecte tous les 180 jours sur un serveur, vous pouvez aussi appliquer **Disable key expiry** sur `briefing` dans la console Tailscale — ou utiliser le tag `tag:briefing`, qui désactive déjà l'expiration par défaut.)*
