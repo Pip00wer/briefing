@@ -112,6 +112,83 @@ export function moveItemByDirection<T>(
   return next
 }
 
+export type VerticalDropZone = 'before' | 'inside' | 'after'
+
+export function resolveVerticalDropZone(
+  offsetY: number,
+  height: number,
+  allowInside: boolean,
+): VerticalDropZone {
+  if (height <= 0) {
+    return allowInside ? 'inside' : 'after'
+  }
+  const ratio = Math.max(0, Math.min(1, offsetY / height))
+  if (allowInside) {
+    if (ratio < 0.25) return 'before'
+    if (ratio > 0.75) return 'after'
+    return 'inside'
+  }
+  return ratio < 0.5 ? 'before' : 'after'
+}
+
+export function reorderItemsByDrop<T extends { id: number }>(
+  items: readonly T[],
+  draggedId: number,
+  targetId: number,
+  placement: 'before' | 'after',
+): T[] | null {
+  if (draggedId === targetId) return null
+  const dragged = items.find((item) => item.id === draggedId)
+  if (!dragged) return null
+  if (!items.some((item) => item.id === targetId)) return null
+
+  const withoutDragged = items.filter((item) => item.id !== draggedId)
+  const targetIdx = withoutDragged.findIndex((item) => item.id === targetId)
+  if (targetIdx < 0) return null
+
+  const insertAt = placement === 'before' ? targetIdx : targetIdx + 1
+  const next = [...withoutDragged]
+  next.splice(insertAt, 0, dragged)
+
+  if (next.every((item, idx) => item.id === items[idx]?.id)) {
+    return null
+  }
+  return next
+}
+
+export type TopicDropPositionTarget =
+  | { kind: 'end' }
+  | { kind: 'item'; targetTopicId: number; placement: 'before' | 'after' }
+
+/**
+ * Compute the 0-based target index expected by `PUT /api/topics/{id}/move`
+ * (index in the target group after removing `draggedTopicId`).
+ * Returns `null` when the drop would leave the group order unchanged.
+ */
+export function computeTopicMovePosition(
+  targetGroupTopics: readonly { id: number }[],
+  draggedTopicId: number,
+  dropTarget: TopicDropPositionTarget,
+): number | null {
+  const originalIdx = targetGroupTopics.findIndex((item) => item.id === draggedTopicId)
+  const withoutDragged = targetGroupTopics.filter((item) => item.id !== draggedTopicId)
+
+  let insertAt: number
+  if (dropTarget.kind === 'end') {
+    insertAt = withoutDragged.length
+  } else {
+    if (dropTarget.targetTopicId === draggedTopicId) return null
+    const targetIdx = withoutDragged.findIndex((item) => item.id === dropTarget.targetTopicId)
+    if (targetIdx < 0) return null
+    insertAt = dropTarget.placement === 'before' ? targetIdx : targetIdx + 1
+  }
+
+  if (originalIdx >= 0 && insertAt === originalIdx) {
+    return null
+  }
+  return insertAt
+}
+
 export function loadSavedSelection(): WorkspaceSelection | null {
   try {
     const raw = window.localStorage.getItem(ACTIVE_SELECTION_STORAGE_KEY)

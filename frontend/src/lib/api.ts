@@ -15,12 +15,14 @@ import type {
   ThemeClonePayload,
   ThemeCreatePayload,
   ThemeDetailRead,
+  ThemeFromTopicsPayload,
   ThemeRead,
   ThemesReorderPayload,
   ThemeUpdatePayload,
   TopicClonePayload,
   TopicCreatePayload,
   TopicDetailRead,
+  TopicMovePayload,
   TopicRead,
   TopicsReorderPayload,
   TopicUpdatePayload,
@@ -128,12 +130,31 @@ export async function reorderTopics(payload: TopicsReorderPayload): Promise<Topi
   })
 }
 
+export async function moveTopic(
+  topicId: number,
+  payload: TopicMovePayload,
+): Promise<TopicRead> {
+  return requestJson<TopicRead>(`/api/topics/${topicId}/move`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
 export async function listThemes(): Promise<ThemeRead[]> {
   return requestJson<ThemeRead[]>('/api/themes')
 }
 
 export async function createTheme(payload: ThemeCreatePayload): Promise<ThemeRead> {
   return requestJson<ThemeRead>('/api/themes', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function createThemeFromTopics(
+  payload: ThemeFromTopicsPayload,
+): Promise<ThemeRead> {
+  return requestJson<ThemeRead>('/api/themes/from-topics', {
     method: 'POST',
     body: JSON.stringify(payload),
   })

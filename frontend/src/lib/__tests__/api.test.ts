@@ -4,11 +4,13 @@ import {
   clonePublicTheme,
   clonePublicTopic,
   createTheme,
+  createThemeFromTopics,
   deleteTheme,
   getModelsOverview,
   getPublicThemeBriefing,
   getTheme,
   listThemes,
+  moveTopic,
   reorderThemes,
   reorderTopics,
   resetModelSelection,
@@ -277,6 +279,36 @@ describe('api client helpers', () => {
       expect.objectContaining({
         method: 'POST',
         body: JSON.stringify({ name: 'Ma politique' }),
+      }),
+    )
+
+    await moveTopic(3, { theme_id: 10, position: 1 })
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      10,
+      '/api/topics/3/move',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ theme_id: 10, position: 1 }),
+      }),
+    )
+
+    await createThemeFromTopics({
+      name: 'Tech & IA',
+      is_public: false,
+      target_topic_id: 3,
+      moved_topic_id: 4,
+    })
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      11,
+      '/api/themes/from-topics',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Tech & IA',
+          is_public: false,
+          target_topic_id: 3,
+          moved_topic_id: 4,
+        }),
       }),
     )
   })

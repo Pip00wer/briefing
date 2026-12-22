@@ -229,6 +229,171 @@ def test_reorder_themes_and_topics(client: TestClient) -> None:
     )
 
 
+def test_move_topic_atomically_across_and_within_groups(client: TestClient) -> None:
+    theme_a = _create_theme(client, "Thème A")
+    theme_b = _create_theme(client, "Thème B")
+
+    a1 = _create_topic(client, "A1", theme_id=theme_a["id"])
+    a2 = _create_topic(client, "A2", theme_id=theme_a["id"])
+    a3 = _create_topic(client, "A3", theme_id=theme_a["id"])
+    b1 = _create_topic(client, "B1", theme_id=theme_b["id"])
+    b2 = _create_topic(client, "B2", theme_id=theme_b["id"])
+    s1 = _create_topic(client, "Solo 1")
+    s2 = _create_topic(client, "Solo 2")
+
+    # Move within same theme (A3 -> index 1)
+    moved_same = client.put(
+        f"/api/topics/{a3['id']}/move",
+        json={"theme_id": theme_a["id"], "position": 1},
+    )
+    assert moved_same.status_code == 200
+    assert moved_same.json()["position"] == 1
+    themes_by_id = {t["id"]: t for t in client.get("/api/themes").json()}
+    assert [t["id"] for t in themes_by_id[theme_a["id"]]["topics"]] == [
+        a1["id"],
+        a3["id"],
+        a2["id"],
+    ]
+
+    # Move across themes at exact position (A3 -> Theme B at index 1, clamping source positions)
+    moved_cross = client.put(
+        f"/api/topics/{a3['id']}/move",
+        json={"theme_id": theme_b["id"], "position": 1},
+    )
+    assert moved_cross.status_code == 200
+    assert moved_cross.json()["theme_id"] == theme_b["id"]
+    assert moved_cross.json()["position"] == 1
+    themes_by_id = {t["id"]: t for t in client.get("/api/themes").json()}
+    assert [(t["id"], t["position"]) for t in themes_by_id[theme_a["id"]]["topics"]] == [
+        (a1["id"], 0),
+        (a2["id"], 1),
+    ]
+    assert [(t["id"], t["position"]) for t in themes_by_id[theme_b["id"]]["topics"]] == [
+        (b1["id"], 0),
+        (a3["id"], 1),
+        (b2["id"], 2),
+    ]
+
+    # Detach to standalone at position 1
+    detached = client.put(
+        f"/api/topics/{b2['id']}/move",
+        json={"theme_id": None, "position": 1},
+    )
+    assert detached.status_code == 200
+    assert detached.json()["theme_id"] is None
+    assert detached.json()["position"] == 1
+    standalone = [t for t in client.get("/api/topics").json() if t["theme_id"] is None]
+    assert [(t["id"], t["position"]) for t in standalone] == [
+        (s1["id"], 0),
+        (b2["id"], 1),
+        (s2["id"], 2),
+    ]
+
+    # Out-of-bounds position clamps to end; negative / missing entities rejected
+    clamped = client.put(
+        f"/api/topics/{s1['id']}/move",
+        json={"theme_id": theme_a["id"], "position": 99},
+    )
+    assert clamped.status_code == 200
+    assert clamped.json()["position"] == 2
+    assert (
+        client.put(
+            f"/api/topics/{s1['id']}/move", json={"theme_id": 9999, "position": 0}
+        ).status_code
+        == 404
+    )
+    assert (
+        client.put("/api/topics/9999/move", json={"theme_id": None, "position": 0}).status_code
+        == 404
+    )
+    assert (
+        client.put(
+            f"/api/topics/{s1['id']}/move", json={"theme_id": None, "position": -1}
+        ).status_code
+        == 422
+    )
+
+
+def test_create_theme_from_standalone_topics_preserves_sources_and_briefings(
+    client: TestClient, db_session: Session
+) -> None:
+    first = _create_topic(client, "IA Générative", is_public=True)
+    second = _create_topic(client, "Open Source", is_public=False)
+    remaining = _create_topic(client, "Rust")
+
+    client.post(f"/api/topics/{first['id']}/sources", json={"url": "https://example.com/ai.xml"})
+    _seed_briefing(db_session, first["id"], overview="Édition IA")
+    _seed_briefing(db_session, second["id"], overview="Édition OSS")
+
+    created = client.post(
+        "/api/themes/from-topics",
+        json={
+            "name": "Tech & IA",
+            "is_public": False,
+            "target_topic_id": first["id"],
+            "moved_topic_id": second["id"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    theme = created.json()
+    assert theme["name"] == "Tech & IA"
+    assert theme["slug"] == "tech-ia"
+    assert theme["is_public"] is False
+    assert theme["topic_count"] == 2
+    assert [(t["id"], t["position"], t["max_cards"]) for t in theme["topics"]] == [
+        (first["id"], 0, 5),
+        (second["id"], 1, 5),
+    ]
+    assert theme["topics"][0]["source_count"] == 1
+    assert theme["topics"][0]["is_public"] is True
+
+    # Briefings remain intact and appear in the composed theme detail
+    composed = client.get(f"/api/themes/{theme['id']}").json()
+    assert [s["briefing"]["overview"] for s in composed["sections"]] == [
+        "Édition IA",
+        "Édition OSS",
+    ]
+
+    # Remaining standalone topics are renumbered cleanly
+    standalone = [t for t in client.get("/api/topics").json() if t["theme_id"] is None]
+    assert [(t["id"], t["position"]) for t in standalone] == [(remaining["id"], 0)]
+
+    # Validation errors: same topic, non-standalone topic, unknown topic
+    assert (
+        client.post(
+            "/api/themes/from-topics",
+            json={
+                "name": "Doublon",
+                "target_topic_id": remaining["id"],
+                "moved_topic_id": remaining["id"],
+            },
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/themes/from-topics",
+            json={
+                "name": "Déjà groupé",
+                "target_topic_id": first["id"],
+                "moved_topic_id": remaining["id"],
+            },
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/themes/from-topics",
+            json={
+                "name": "Inconnu",
+                "target_topic_id": 9999,
+                "moved_topic_id": remaining["id"],
+            },
+        ).status_code
+        == 404
+    )
+
+
 def test_delete_theme_detaches_subtopics_by_default(
     client: TestClient, db_session: Session
 ) -> None:

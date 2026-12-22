@@ -196,6 +196,7 @@ Toutes les routes métier sont préfixées par `/api`.
 | `GET` | `/health` | État du service et réglages SQLite (`WAL`, `foreign_keys`). |
 | `GET` | `/api/themes` | Liste ordonnée des thèmes et de leurs sous-thèmes. |
 | `POST` | `/api/themes` | Crée un thème. |
+| `POST` | `/api/themes/from-topics` | Crée un thème regroupant deux sujets indépendants existants. |
 | `PUT` | `/api/themes/reorder` | Réordonne les thèmes. |
 | `GET` | `/api/themes/{id}` | Édition composée SWR d'un thème (sections + temps de lecture cumulé). |
 | `PATCH` | `/api/themes/{id}` | Renomme un thème, bascule `is_public` (avec cascade optionnelle aux sous-thèmes). |
@@ -203,6 +204,7 @@ Toutes les routes métier sont préfixées par `/api`.
 | `GET` | `/api/topics` | Liste des sujets/sous-thèmes avec leur nombre de sources. |
 | `POST` | `/api/topics` | Crée un sujet ou sous-thème (`theme_id`, `max_cards`). |
 | `PUT` | `/api/topics/reorder` | Réordonne les sujets d'un groupe (`theme_id` ou sujets indépendants). |
+| `PUT` | `/api/topics/{id}/move` | Déplace atomiquement un sujet/sous-thème vers un thème (ou en indépendant) à une position donnée. |
 | `GET` | `/api/topics/{id}` | Détail d'un sujet et ses sources. |
 | `PATCH` | `/api/topics/{id}` | Renomme un sujet, bascule `is_public`, modifie `theme_id` ou `max_cards`. |
 | `DELETE` | `/api/topics/{id}` | Supprime un sujet (sources partagées conservées). |

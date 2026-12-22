@@ -28,6 +28,7 @@ from app.schemas import (
     SourceUpdate,
     TopicCreate,
     TopicDetailRead,
+    TopicMovePayload,
     TopicRead,
     TopicsReorderPayload,
     TopicUpdate,
@@ -341,6 +342,68 @@ def update_topic(
         topic.position = new_position
 
     session.add(topic)
+    session.commit()
+    session.refresh(topic)
+    return to_topic_read(topic, source_count=count_topic_sources(session, topic_id))
+
+
+@router.put("/{topic_id}/move", response_model=TopicRead)
+def move_topic(
+    topic_id: int,
+    payload: TopicMovePayload,
+    session: SessionDep,
+) -> TopicRead:
+    """Atomically move a topic to ``payload.theme_id`` at ``payload.position`` and renumber."""
+    topic = _get_topic_or_404(session, topic_id)
+    if payload.theme_id is not None:
+        get_theme_or_404(session, payload.theme_id)
+
+    source_theme_id = topic.theme_id
+    target_theme_id = payload.theme_id
+
+    if source_theme_id == target_theme_id:
+        siblings = [
+            item
+            for item in session.exec(
+                select(Topic)
+                .where(topic_group_filter(source_theme_id))
+                .order_by(*topic_ordering())
+            ).all()
+            if item.id != topic_id
+        ]
+        insert_at = min(payload.position, len(siblings))
+        siblings.insert(insert_at, topic)
+        for index, item in enumerate(siblings):
+            item.position = index
+            session.add(item)
+    else:
+        source_siblings = [
+            item
+            for item in session.exec(
+                select(Topic)
+                .where(topic_group_filter(source_theme_id))
+                .order_by(*topic_ordering())
+            ).all()
+            if item.id != topic_id
+        ]
+        for index, item in enumerate(source_siblings):
+            item.position = index
+            session.add(item)
+
+        target_siblings = list(
+            session.exec(
+                select(Topic)
+                .where(topic_group_filter(target_theme_id))
+                .order_by(*topic_ordering())
+            ).all()
+        )
+        insert_at = min(payload.position, len(target_siblings))
+        topic.theme_id = target_theme_id
+        target_siblings.insert(insert_at, topic)
+        for index, item in enumerate(target_siblings):
+            item.position = index
+            session.add(item)
+
     session.commit()
     session.refresh(topic)
     return to_topic_read(topic, source_count=count_topic_sources(session, topic_id))

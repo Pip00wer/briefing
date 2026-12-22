@@ -384,3 +384,16 @@ export function CloseIcon(props: IconProps) {
     </svg>
   )
 }
+
+export function GripVerticalIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true" {...props}>
+      <circle cx="7.5" cy="5" r="1.25" />
+      <circle cx="12.5" cy="5" r="1.25" />
+      <circle cx="7.5" cy="10" r="1.25" />
+      <circle cx="12.5" cy="10" r="1.25" />
+      <circle cx="7.5" cy="15" r="1.25" />
+      <circle cx="12.5" cy="15" r="1.25" />
+    </svg>
+  )
+}

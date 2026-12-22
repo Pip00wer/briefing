@@ -32,6 +32,7 @@ from app.routers.topics import (
     next_topic_position,
     to_topic_detail_read,
     to_topic_read,
+    topic_group_filter,
     topic_ordering,
 )
 from app.schemas import (
@@ -41,6 +42,7 @@ from app.schemas import (
     ThemeCloneRequest,
     ThemeCreate,
     ThemeDetailRead,
+    ThemeFromTopicsPayload,
     ThemeRead,
     ThemeSectionRead,
     ThemesReorderPayload,
@@ -176,6 +178,68 @@ def create_theme(payload: ThemeCreate, session: SessionDep) -> ThemeRead:
             session.commit()
             session.refresh(theme)
             return _to_theme_read(theme, [])
+        except IntegrityError:
+            session.rollback()
+            if attempt + 1 >= MAX_SLUG_COMMIT_RETRIES:
+                raise
+    raise RuntimeError("Unreachable")
+
+
+@router.post("/themes/from-topics", response_model=ThemeRead, status_code=status.HTTP_201_CREATED)
+def create_theme_from_topics(
+    payload: ThemeFromTopicsPayload,
+    session: SessionDep,
+) -> ThemeRead:
+    """Create a new theme grouping two existing standalone topics in a single transaction."""
+    if payload.target_topic_id == payload.moved_topic_id:
+        raise HTTPException(
+            status_code=422,
+            detail="target_topic_id and moved_topic_id must be distinct",
+        )
+
+    for attempt in range(MAX_SLUG_COMMIT_RETRIES):
+        target_topic = session.get(Topic, payload.target_topic_id)
+        moved_topic = session.get(Topic, payload.moved_topic_id)
+        if target_topic is None or moved_topic is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Topic not found")
+        if target_topic.theme_id is not None or moved_topic.theme_id is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="Both topics must be standalone to form a new theme",
+            )
+
+        theme = Theme(
+            name=payload.name,
+            slug=_generate_unique_theme_slug(session, payload.name),
+            is_public=payload.is_public,
+            position=_next_theme_position(session),
+        )
+        session.add(theme)
+        try:
+            session.flush()
+            target_topic.theme_id = theme.id
+            target_topic.position = 0
+            moved_topic.theme_id = theme.id
+            moved_topic.position = 1
+            session.add(target_topic)
+            session.add(moved_topic)
+
+            remaining_standalone = [
+                item
+                for item in session.exec(
+                    select(Topic)
+                    .where(topic_group_filter(None))
+                    .order_by(*topic_ordering())
+                ).all()
+                if item.id not in (target_topic.id, moved_topic.id)
+            ]
+            for index, item in enumerate(remaining_standalone):
+                item.position = index
+                session.add(item)
+
+            session.commit()
+            session.refresh(theme)
+            return _build_theme_read(session, theme)
         except IntegrityError:
             session.rollback()
             if attempt + 1 >= MAX_SLUG_COMMIT_RETRIES:

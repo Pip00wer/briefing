@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   createTheme,
+  createThemeFromTopics,
   createTopic,
   deleteTheme,
   deleteTopic,
@@ -9,6 +10,7 @@ import {
   getTopic,
   listThemes,
   listTopics,
+  moveTopic,
   reorderThemes,
   reorderTopics,
   updateTheme,
@@ -51,7 +53,7 @@ import { FolderIcon, GlobeIcon, HistoryIcon, PlusIcon, RefreshIcon, TrashIcon } 
 import { RefreshProgress } from './RefreshProgress'
 import { SourcesPanel } from './SourcesPanel'
 import { ThemeView, type SectionRefreshFeedback } from './ThemeView'
-import { WorkspaceSidebar } from './WorkspaceSidebar'
+import { WorkspaceSidebar, type GroupTopicsRequest } from './WorkspaceSidebar'
 
 export { ACTIVE_TOPIC_STORAGE_KEY }
 
@@ -414,6 +416,114 @@ export function TopicWorkspace({
       setGlobalError(err instanceof Error ? err.message : 'Impossible de créer ce sujet.')
     } finally {
       setCreatingTopic(false)
+    }
+  }
+
+  const handleCreateSubtopicInline = async (themeId: number, name: string) => {
+    setGlobalError(null)
+    try {
+      const created = await createTopic({
+        name,
+        is_public: false,
+        theme_id: themeId,
+        max_cards: 3,
+      })
+      setShowNewTopicForm(false)
+      setShowNewThemeForm(false)
+      await refreshWorkspaceLists({ kind: 'topic', id: created.id })
+      setShowSources(true)
+      setShowHistory(false)
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : 'Impossible de créer ce sous-thème.')
+      throw err
+    }
+  }
+
+  const handleReorderThemesByDrop = async (themeIds: number[]) => {
+    if (isReorderingRef.current) return
+    const previousThemes = themes
+    const byId = new Map(themes.map((theme) => [theme.id, theme]))
+    const optimistic = themeIds
+      .map((id, idx) => {
+        const found = byId.get(id)
+        return found ? { ...found, position: idx } : null
+      })
+      .filter((item): item is ThemeRead => item !== null)
+
+    isReorderingRef.current = true
+    setIsReordering(true)
+    setGlobalError(null)
+    if (optimistic.length === themes.length) {
+      setThemes(optimistic)
+    }
+    try {
+      const updated = await reorderThemes({ theme_ids: themeIds })
+      setThemes(updated)
+    } catch (err) {
+      setThemes(previousThemes)
+      setGlobalError(err instanceof Error ? err.message : 'Impossible de réordonner les thèmes.')
+    } finally {
+      isReorderingRef.current = false
+      setIsReordering(false)
+    }
+  }
+
+  const handleMoveTopicByDrop = async (
+    topicId: number,
+    targetThemeId: number | null,
+    position: number,
+  ) => {
+    if (isReorderingRef.current) return
+    const sourceThemeId = topics.find((topic) => topic.id === topicId)?.theme_id ?? null
+
+    isReorderingRef.current = true
+    setIsReordering(true)
+    setGlobalError(null)
+    try {
+      const updated = await moveTopic(topicId, { theme_id: targetThemeId, position })
+      setTopicDetail((prev) =>
+        prev && prev.id === updated.id
+          ? { ...prev, theme_id: updated.theme_id, position: updated.position }
+          : prev,
+      )
+      await refreshWorkspaceLists(selectionRef.current)
+      if (
+        selectionRef.current?.kind === 'theme' &&
+        (selectionRef.current.id === sourceThemeId || selectionRef.current.id === targetThemeId)
+      ) {
+        await loadThemeData(selectionRef.current.id, { silent: true })
+      }
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : 'Impossible de déplacer ce sujet.')
+    } finally {
+      isReorderingRef.current = false
+      setIsReordering(false)
+    }
+  }
+
+  const handleGroupTopicsIntoTheme = async (request: GroupTopicsRequest) => {
+    if (isReorderingRef.current) return
+    isReorderingRef.current = true
+    setIsReordering(true)
+    setGlobalError(null)
+    try {
+      const created = await createThemeFromTopics({
+        name: request.name,
+        is_public: request.isPublic,
+        target_topic_id: request.targetTopicId,
+        moved_topic_id: request.movedTopicId,
+      })
+      setShowNewThemeForm(false)
+      setShowNewTopicForm(false)
+      await refreshWorkspaceLists({ kind: 'theme', id: created.id })
+    } catch (err) {
+      setGlobalError(
+        err instanceof Error ? err.message : 'Impossible de regrouper ces sujets dans un thème.',
+      )
+      throw err
+    } finally {
+      isReorderingRef.current = false
+      setIsReordering(false)
     }
   }
 
@@ -1006,9 +1116,13 @@ export function TopicWorkspace({
         onCloseMobile={() => onCloseMobileSidebar?.()}
         onSelect={selectWorkspaceItem}
         onCreateThemeClick={openNewThemeForm}
-        onCreateTopicClick={openNewTopicForm}
+        onCreateStandaloneTopicClick={() => openNewTopicForm(null)}
+        onCreateSubtopicInline={handleCreateSubtopicInline}
         onMoveTheme={handleMoveTheme}
         onMoveTopic={handleMoveTopic}
+        onReorderThemesByDrop={handleReorderThemesByDrop}
+        onMoveTopicByDrop={handleMoveTopicByDrop}
+        onGroupTopicsIntoTheme={handleGroupTopicsIntoTheme}
         canRefreshAll={!loadingWorkspace && refreshableTopics.length > 0}
         refreshableCount={refreshableTopics.length}
         isAnyRefreshRunning={isAnyRefreshRunning}

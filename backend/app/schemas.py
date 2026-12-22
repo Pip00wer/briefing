@@ -305,6 +305,13 @@ class TopicsReorderPayload(BaseModel):
     topic_ids: list[int] = Field(min_length=1)
 
 
+class TopicMovePayload(BaseModel):
+    """Move a single topic into a target group (theme or standalone) at a 0-based index."""
+
+    theme_id: int | None = None
+    position: int = Field(default=0, ge=0)
+
+
 # ---------------------------------------------------------------------------
 # Themes (2-level hierarchy: Theme -> subtopics -> sources)
 # ---------------------------------------------------------------------------
@@ -315,6 +322,20 @@ class ThemeCreate(BaseModel):
 
     name: str = Field(min_length=1, max_length=120)
     is_public: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        return _strip_required_name(value, "Theme")
+
+
+class ThemeFromTopicsPayload(BaseModel):
+    """Payload to create a new theme grouping two existing standalone topics."""
+
+    name: str = Field(min_length=1, max_length=120)
+    is_public: bool = False
+    target_topic_id: int
+    moved_topic_id: int
 
     @field_validator("name")
     @classmethod
