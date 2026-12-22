@@ -98,6 +98,11 @@ export interface TopicsReorderPayload {
   topic_ids: number[]
 }
 
+export interface TopicMovePayload {
+  theme_id: number | null
+  position: number
+}
+
 export interface ThemeRead {
   id: number
   name: string
@@ -128,6 +133,13 @@ export interface ThemeDetailRead {
 export interface ThemeCreatePayload {
   name: string
   is_public?: boolean
+}
+
+export interface ThemeFromTopicsPayload {
+  name: string
+  is_public?: boolean
+  target_topic_id: number
+  moved_topic_id: number
 }
 
 export interface ThemeUpdatePayload {

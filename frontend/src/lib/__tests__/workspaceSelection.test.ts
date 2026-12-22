@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
   applyLiveBriefingsToThemeDetail,
+  computeTopicMovePosition,
   getAllOrderedTopics,
   getStandaloneTopics,
   moveItemByDirection,
   patchThemeDetailBriefing,
+  reorderItemsByDrop,
+  resolveVerticalDropZone,
   resolveWorkspaceSelection,
   upsertStreamingCard,
   type WorkspaceSelection,
@@ -166,5 +169,45 @@ describe('workspaceSelection helpers', () => {
     const step1 = upsertStreamingCard([], { index: 0, total: 2, card: cardA })
     const step2 = upsertStreamingCard(step1, { index: 1, total: 2, card: cardB })
     expect(step2.map((c) => c.title)).toEqual(['A', 'B'])
+  })
+
+  it('resolves vertical drop zones with or without an inside grouping band', () => {
+    expect(resolveVerticalDropZone(5, 40, false)).toBe('before')
+    expect(resolveVerticalDropZone(30, 40, false)).toBe('after')
+
+    expect(resolveVerticalDropZone(4, 40, true)).toBe('before')
+    expect(resolveVerticalDropZone(20, 40, true)).toBe('inside')
+    expect(resolveVerticalDropZone(36, 40, true)).toBe('after')
+  })
+
+  it('reorders items on drag-and-drop and returns null on no-op drops', () => {
+    const items = [{ id: 1 }, { id: 2 }, { id: 3 }]
+    expect(reorderItemsByDrop(items, 1, 1, 'before')).toBeNull()
+    expect(reorderItemsByDrop(items, 1, 2, 'before')).toBeNull()
+    expect(reorderItemsByDrop(items, 3, 2, 'after')).toBeNull()
+
+    expect(reorderItemsByDrop(items, 1, 2, 'after')?.map((i) => i.id)).toEqual([2, 1, 3])
+    expect(reorderItemsByDrop(items, 3, 1, 'before')?.map((i) => i.id)).toEqual([3, 1, 2])
+  })
+
+  it('computes exact target position for same-group and cross-group topic drops', () => {
+    const group = [{ id: 10 }, { id: 20 }, { id: 30 }]
+
+    // Same-group no-ops return null
+    expect(computeTopicMovePosition(group, 20, { kind: 'item', targetTopicId: 20, placement: 'before' })).toBeNull()
+    expect(computeTopicMovePosition(group, 20, { kind: 'item', targetTopicId: 10, placement: 'after' })).toBeNull()
+    expect(computeTopicMovePosition(group, 20, { kind: 'item', targetTopicId: 30, placement: 'before' })).toBeNull()
+    expect(computeTopicMovePosition(group, 30, { kind: 'end' })).toBeNull()
+
+    // Same-group real moves
+    expect(computeTopicMovePosition(group, 30, { kind: 'item', targetTopicId: 10, placement: 'before' })).toBe(0)
+    expect(computeTopicMovePosition(group, 10, { kind: 'item', targetTopicId: 20, placement: 'after' })).toBe(1)
+    expect(computeTopicMovePosition(group, 10, { kind: 'end' })).toBe(2)
+
+    // Cross-group moves (dragged id 99 not currently in target group)
+    expect(computeTopicMovePosition(group, 99, { kind: 'end' })).toBe(3)
+    expect(computeTopicMovePosition(group, 99, { kind: 'item', targetTopicId: 20, placement: 'before' })).toBe(1)
+    expect(computeTopicMovePosition(group, 99, { kind: 'item', targetTopicId: 20, placement: 'after' })).toBe(2)
+    expect(computeTopicMovePosition([], 99, { kind: 'end' })).toBe(0)
   })
 })
