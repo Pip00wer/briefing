@@ -1,14 +1,23 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ApiError,
+  clonePublicTheme,
   clonePublicTopic,
+  createTheme,
+  deleteTheme,
   getModelsOverview,
+  getPublicThemeBriefing,
+  getTheme,
+  listThemes,
+  reorderThemes,
+  reorderTopics,
   resetModelSelection,
   updateModelLimits,
   updateModelSelection,
   updateSource,
+  updateTheme,
 } from '../api'
-import type { AIModelsOverviewRead, SourceRead } from '../../types/api'
+import type { AIModelsOverviewRead, SourceRead, ThemeRead } from '../../types/api'
 
 describe('api client helpers', () => {
   afterEach(() => {
@@ -173,6 +182,102 @@ describe('api client helpers', () => {
       4,
       '/api/models/selection',
       expect.objectContaining({ method: 'DELETE' }),
+    )
+  })
+
+  it('calls /api/themes, reorder, and public theme endpoints with expected methods and payloads', async () => {
+    const sampleTheme: ThemeRead = {
+      id: 10,
+      name: 'Actualité politique',
+      slug: 'actualite-politique',
+      is_public: true,
+      position: 0,
+      created_at: '2026-12-22T10:00:00Z',
+      topic_count: 0,
+      topics: [],
+    }
+
+    const fetchMock = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      if (init?.method === 'DELETE') {
+        return Promise.resolve(new Response(null, { status: 204 }))
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(sampleTheme), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await listThemes()
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/themes', expect.any(Object))
+
+    await createTheme({ name: 'Actualité politique', is_public: false })
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/themes',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ name: 'Actualité politique', is_public: false }),
+      }),
+    )
+
+    await getTheme(10)
+    expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/themes/10', expect.any(Object))
+
+    await updateTheme(10, { is_public: true, apply_visibility_to_subtopics: true })
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      4,
+      '/api/themes/10',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ is_public: true, apply_visibility_to_subtopics: true }),
+      }),
+    )
+
+    await deleteTheme(10, true)
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      5,
+      '/api/themes/10?delete_subtopics=true',
+      expect.objectContaining({ method: 'DELETE' }),
+    )
+
+    await reorderThemes({ theme_ids: [2, 1] })
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      6,
+      '/api/themes/reorder',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ theme_ids: [2, 1] }),
+      }),
+    )
+
+    await reorderTopics({ theme_id: 10, topic_ids: [3, 4] })
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      7,
+      '/api/topics/reorder',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ theme_id: 10, topic_ids: [3, 4] }),
+      }),
+    )
+
+    await getPublicThemeBriefing('actualite/politique')
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      8,
+      '/api/public/themes/actualite%2Fpolitique',
+      expect.any(Object),
+    )
+
+    await clonePublicTheme('actualite/politique', { name: 'Ma politique' })
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      9,
+      '/api/public/themes/actualite%2Fpolitique/clone',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ name: 'Ma politique' }),
+      }),
     )
   })
 })

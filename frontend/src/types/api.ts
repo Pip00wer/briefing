@@ -59,6 +59,9 @@ export interface TopicRead {
   is_public: boolean
   source_count: number
   created_at: string
+  theme_id: number | null
+  position: number
+  max_cards: number
 }
 
 export interface TopicDetailRead extends TopicRead {
@@ -75,6 +78,8 @@ export interface PublicTopicBriefingRead {
 export interface TopicCreatePayload {
   name: string
   is_public?: boolean
+  theme_id?: number | null
+  max_cards?: number | null
 }
 
 export interface TopicClonePayload {
@@ -84,6 +89,74 @@ export interface TopicClonePayload {
 export interface TopicUpdatePayload {
   name?: string
   is_public?: boolean
+  theme_id?: number | null
+  max_cards?: number
+}
+
+export interface TopicsReorderPayload {
+  theme_id: number | null
+  topic_ids: number[]
+}
+
+export interface ThemeRead {
+  id: number
+  name: string
+  slug: string
+  is_public: boolean
+  position: number
+  created_at: string
+  topic_count: number
+  topics: TopicRead[]
+}
+
+export interface ThemeSectionRead {
+  topic: TopicDetailRead
+  briefing: BriefingRead | null
+}
+
+export interface ThemeDetailRead {
+  id: number
+  name: string
+  slug: string
+  is_public: boolean
+  position: number
+  created_at: string
+  sections: ThemeSectionRead[]
+  total_reading_time_min: number
+}
+
+export interface ThemeCreatePayload {
+  name: string
+  is_public?: boolean
+}
+
+export interface ThemeUpdatePayload {
+  name?: string
+  is_public?: boolean
+  apply_visibility_to_subtopics?: boolean
+}
+
+export interface ThemeClonePayload {
+  name?: string
+}
+
+export interface ThemesReorderPayload {
+  theme_ids: number[]
+}
+
+export interface PublicThemeSectionRead {
+  name: string
+  slug: string
+  max_cards: number
+  sources: PublicSourceRead[]
+  briefing: BriefingRead | null
+}
+
+export interface PublicThemeBriefingRead {
+  name: string
+  slug: string
+  sections: PublicThemeSectionRead[]
+  total_reading_time_min: number
 }
 
 export interface SourceAttachPayload {

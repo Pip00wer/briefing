@@ -1,0 +1,144 @@
+import type { ThemeRead, TopicRead } from '../types/api'
+
+export type WorkspaceSelection =
+  | { kind: 'theme'; id: number }
+  | { kind: 'topic'; id: number }
+
+export const ACTIVE_SELECTION_STORAGE_KEY = 'briefing-active-selection'
+export const ACTIVE_TOPIC_STORAGE_KEY = 'briefing-active-topic-id'
+
+export function isSameSelection(
+  a: WorkspaceSelection | null,
+  b: WorkspaceSelection | null,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.kind === b.kind && a.id === b.id
+}
+
+export function selectionExists(
+  selection: WorkspaceSelection | null | undefined,
+  themes: readonly ThemeRead[],
+  topics: readonly TopicRead[],
+): boolean {
+  if (!selection) return false
+  if (selection.kind === 'theme') {
+    return themes.some((theme) => theme.id === selection.id)
+  }
+  return topics.some((topic) => topic.id === selection.id)
+}
+
+export function getStandaloneTopics(topics: readonly TopicRead[]): TopicRead[] {
+  return topics.filter((topic) => topic.theme_id === null)
+}
+
+/**
+ * Return every topic in the exact visual order displayed in the sidebar:
+ * each theme's subtopics in order, followed by standalone topics.
+ */
+export function getAllOrderedTopics(
+  themes: readonly ThemeRead[],
+  topics: readonly TopicRead[],
+): TopicRead[] {
+  const ordered: TopicRead[] = []
+  const seen = new Set<number>()
+  for (const theme of themes) {
+    for (const topic of theme.topics) {
+      if (!seen.has(topic.id)) {
+        seen.add(topic.id)
+        ordered.push(topic)
+      }
+    }
+  }
+  for (const topic of topics) {
+    if (!seen.has(topic.id)) {
+      seen.add(topic.id)
+      ordered.push(topic)
+    }
+  }
+  return ordered
+}
+
+export function resolveWorkspaceSelection(
+  themes: readonly ThemeRead[],
+  topics: readonly TopicRead[],
+  options: {
+    preferred?: WorkspaceSelection | null
+    current?: WorkspaceSelection | null
+    saved?: WorkspaceSelection | null
+  } = {},
+): WorkspaceSelection | null {
+  const candidates = [options.preferred, options.current, options.saved]
+  for (const candidate of candidates) {
+    if (candidate && selectionExists(candidate, themes, topics)) {
+      return candidate
+    }
+  }
+  if (themes.length > 0) {
+    return { kind: 'theme', id: themes[0].id }
+  }
+  if (topics.length > 0) {
+    return { kind: 'topic', id: topics[0].id }
+  }
+  return null
+}
+
+export function moveItemByDirection<T>(
+  items: readonly T[],
+  index: number,
+  direction: 'up' | 'down',
+): T[] | null {
+  const targetIndex = direction === 'up' ? index - 1 : index + 1
+  if (index < 0 || index >= items.length || targetIndex < 0 || targetIndex >= items.length) {
+    return null
+  }
+  const next = [...items]
+  const [moved] = next.splice(index, 1)
+  next.splice(targetIndex, 0, moved)
+  return next
+}
+
+export function loadSavedSelection(): WorkspaceSelection | null {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_SELECTION_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<WorkspaceSelection>
+      if (
+        (parsed.kind === 'theme' || parsed.kind === 'topic') &&
+        typeof parsed.id === 'number' &&
+        Number.isInteger(parsed.id) &&
+        parsed.id > 0
+      ) {
+        return { kind: parsed.kind, id: parsed.id }
+      }
+    }
+    const legacyTopicId = window.localStorage.getItem(ACTIVE_TOPIC_STORAGE_KEY)
+    if (legacyTopicId) {
+      const parsedId = Number(legacyTopicId)
+      if (Number.isInteger(parsedId) && parsedId > 0) {
+        return { kind: 'topic', id: parsedId }
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return null
+}
+
+export function saveSelection(selection: WorkspaceSelection | null): void {
+  try {
+    if (selection) {
+      window.localStorage.setItem(ACTIVE_SELECTION_STORAGE_KEY, JSON.stringify(selection))
+      if (selection.kind === 'topic') {
+        window.localStorage.setItem(ACTIVE_TOPIC_STORAGE_KEY, String(selection.id))
+      } else {
+        window.localStorage.removeItem(ACTIVE_TOPIC_STORAGE_KEY)
+      }
+    } else {
+      window.localStorage.removeItem(ACTIVE_SELECTION_STORAGE_KEY)
+      window.localStorage.removeItem(ACTIVE_TOPIC_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}

@@ -14,6 +14,9 @@ function makeTopic(id: number, name: string, sourceCount: number): TopicRead {
     is_public: false,
     source_count: sourceCount,
     created_at: '2026-12-21T10:00:00Z',
+    theme_id: null,
+    position: id,
+    max_cards: 5,
   }
 }
 
