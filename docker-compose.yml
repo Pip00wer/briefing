@@ -39,9 +39,11 @@ services:
     env_file:
       - .env
     ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
+      # Bound to loopback by default so the local stack is never exposed on the LAN.
+      # For public VPS exposure, override with 80:80 / 443:443 in a dedicated compose file.
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+      - "127.0.0.1:443:443/udp"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

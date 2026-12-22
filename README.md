@@ -143,6 +143,18 @@ curl -fsS "https://${DOMAIN}/health"
 
 Caddy obtient automatiquement un certificat ACME : le domaine doit pointer vers le VPS et les ports `80`/`443` doivent être ouverts. La base SQLite vit dans le volume persistant `briefing_data` (`/app/data`).
 
+> Par sécurité, [`docker-compose.yml`](docker-compose.yml) lie les ports `80`/`443` sur `127.0.0.1` uniquement par défaut.
+
+### Accès privé via Tailscale (zéro port exposé)
+
+Pour accéder à Briefing depuis votre téléphone (en local sur Mac) ou sur un futur serveur **sans ouvrir aucun port**, utilisez l'override sidecar [`docker-compose.tailscale.yml`](docker-compose.tailscale.yml) :
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d --build
+```
+
+Suivez la procédure complète (activation HTTPS MagicDNS, `BASIC_AUTH_HASH` obligatoire sans bypass `localhost`, ACL de moindre privilège et migration serveur) dans [`docs/TAILSCALE.md`](docs/TAILSCALE.md).
+
 ### Protection d'un VPS public (`basic_auth`)
 
 Sur tout domaine autre que `localhost` / `127.0.0.1`, [`Caddyfile`](Caddyfile) protège automatiquement l'interface principale et toutes les routes d'écriture ou de gestion (`/api/topics*`, `refresh`, **`POST /api/public/{slug}/clone`**, etc.) par authentification HTTP Basic, tout en laissant accessibles sans mot de passe la lecture seule des pages partagées (`/p/*`, `GET`/`HEAD` `/api/public/*`), les assets (`/assets/*`) et `/health`. En développement local sur `localhost`, l'authentification reste inactive pour ne pas bloquer le workflow.

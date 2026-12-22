@@ -1,0 +1,61 @@
+# Reverse proxy Caddy durci pour le mode sidecar Tailscale.
+# Tailscale Serve termine le TLS sur https://<hostname>.<tailnet>.ts.net:443
+# et transfère le trafic HTTP vers 127.0.0.1:8080 dans le même namespace réseau.
+#
+# Différences de sécurité avec Caddyfile :
+# - bind 127.0.0.1 : injoignable depuis les autres conteneurs du réseau bridge Docker.
+# - Aucun bypass localhost/127.0.0.1 pour basic_auth (impossible à contourner par en-tête Host).
+# - HSTS actif en permanence (trafic toujours en HTTPS via Tailscale).
+# - API d'administration Caddy désactivée.
+{
+	auto_https off
+	admin off
+	servers {
+		trusted_proxies static 127.0.0.1/32
+	}
+}
+
+http://:8080 {
+	bind 127.0.0.1
+	encode zstd gzip
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+
+	# Défense en profondeur : authentification HTTP Basic obligatoire sur toutes les
+	# routes privées et d'écriture, même à l'intérieur du Tailnet.
+	# Les pages partagées en lecture seule (/p/*, GET/HEAD /api/public/*) restent
+	# accessibles sans mot de passe, mais uniquement à l'intérieur du Tailnet.
+	@protected {
+		not path /p/* /assets/* /favicon.ico /health
+		not {
+			method GET HEAD
+			path /api/public/*
+		}
+	}
+	basic_auth @protected {
+		{$BASIC_AUTH_USER:admin} {$BASIC_AUTH_HASH}
+	}
+
+	# Reverse proxy vers le backend FastAPI (/api/* et /health)
+	@backend path /api/* /health
+	handle @backend {
+		# flush_interval -1 désactive la mise en tampon pour le streaming SSE
+		reverse_proxy backend:8000 {
+			flush_interval -1
+		}
+	}
+
+	# Fichiers statiques du frontend React/Vite avec fallback SPA (/p/:slug, etc.)
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}
