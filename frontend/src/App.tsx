@@ -2,10 +2,12 @@ import { useCallback, useEffect, useState } from 'react'
 import { MoonIcon, SidebarIcon, SlidersIcon, SunIcon } from './components/Icons'
 import { ModelsPanel } from './components/ModelsPanel'
 import { PublicBriefingPage } from './components/PublicBriefingPage'
+import { PublicThemePage } from './components/PublicThemePage'
 import { TopicWorkspace } from './components/TopicWorkspace'
 import { getModelsOverview } from './lib/api'
+import { parsePublicRoute } from './lib/publicRoutes'
 import { saveSelection } from './lib/workspaceSelection'
-import type { AIModelsOverviewRead, TopicDetailRead } from './types/api'
+import type { AIModelsOverviewRead, ThemeRead, TopicDetailRead } from './types/api'
 
 type Theme = 'light' | 'dark'
 
@@ -35,16 +37,6 @@ function getInitialTheme(): Theme {
   return 'light'
 }
 
-function parsePublicSlug(pathname: string): string | null {
-  const match = pathname.match(/^\/p\/([^/]+)\/?$/)
-  if (!match) return null
-  try {
-    return decodeURIComponent(match[1])
-  } catch {
-    return match[1]
-  }
-}
-
 export default function App() {
   const [pathname, setPathname] = useState(() => window.location.pathname)
   const [theme, setTheme] = useState<Theme>(getInitialTheme)
@@ -53,11 +45,12 @@ export default function App() {
   const [showModels, setShowModels] = useState(false)
   const [activeModelId, setActiveModelId] = useState<string | null>(null)
   const [clonedRedirect, setClonedRedirect] = useState<{
-    topicId: number
+    topicId?: number
+    themeId?: number
     message: string
   } | null>(null)
 
-  const publicSlug = parsePublicSlug(pathname)
+  const publicRoute = parsePublicRoute(pathname)
 
   useEffect(() => {
     const root = document.documentElement
@@ -90,7 +83,7 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    if (publicSlug) return
+    if (publicRoute) return
     let active = true
     getModelsOverview(false)
       .then((data) => {
@@ -104,7 +97,7 @@ export default function App() {
     return () => {
       active = false
     }
-  }, [publicSlug])
+  }, [publicRoute])
 
   const navigateTo = (targetPath: string) => {
     setShowModels(false)
@@ -135,7 +128,20 @@ export default function App() {
     navigateTo('/')
   }
 
-  const isWorkspaceView = !publicSlug && !showModels
+  const handleThemeCloned = (cloned: ThemeRead) => {
+    saveSelection({ kind: 'theme', id: cloned.id })
+    const subtopicLabel =
+      cloned.topic_count === 0
+        ? 'aucun sous-thème public'
+        : `${cloned.topic_count} sous-thème${cloned.topic_count > 1 ? 's' : ''} public${cloned.topic_count > 1 ? 's' : ''}`
+    setClonedRedirect({
+      themeId: cloned.id,
+      message: `Thème « ${cloned.name} » cloné (${subtopicLabel}).`,
+    })
+    navigateTo('/')
+  }
+
+  const isWorkspaceView = !publicRoute && !showModels
 
   return (
     <div className="min-h-screen px-4 py-6 sm:px-6 sm:py-10">
@@ -201,7 +207,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2">
-            {!publicSlug && (
+            {!publicRoute && (
               <button
                 type="button"
                 onClick={() => setShowModels((prev) => !prev)}
@@ -262,9 +268,15 @@ export default function App() {
         </header>
 
         <main>
-          {publicSlug ? (
+          {publicRoute?.kind === 'theme' ? (
+            <PublicThemePage
+              slug={publicRoute.slug}
+              onNavigateHome={() => navigateTo('/')}
+              onThemeCloned={handleThemeCloned}
+            />
+          ) : publicRoute?.kind === 'topic' ? (
             <PublicBriefingPage
-              slug={publicSlug}
+              slug={publicRoute.slug}
               onNavigateHome={() => navigateTo('/')}
               onTopicCloned={handleTopicCloned}
             />
@@ -279,7 +291,11 @@ export default function App() {
               <div className={showModels ? 'hidden' : undefined}>
                 <TopicWorkspace
                   onOpenPublicSlug={(slug) => navigateTo(`/p/${encodeURIComponent(slug)}`)}
+                  onOpenPublicThemeSlug={(slug) =>
+                    navigateTo(`/p/theme/${encodeURIComponent(slug)}`)
+                  }
                   initialTopicId={clonedRedirect?.topicId ?? null}
+                  initialThemeId={clonedRedirect?.themeId ?? null}
                   initialNotice={clonedRedirect?.message ?? null}
                   onConsumeInitialSelection={clearClonedRedirect}
                   sidebarCollapsed={sidebarCollapsed}
