@@ -1,4 +1,4 @@
-import type { ThemeRead, TopicRead } from '../types/api'
+import type { BriefingRead, ThemeDetailRead, ThemeRead, TopicRead } from '../types/api'
 
 export type WorkspaceSelection =
   | { kind: 'theme'; id: number }
@@ -123,6 +123,29 @@ export function loadSavedSelection(): WorkspaceSelection | null {
     // Ignore storage access errors
   }
   return null
+}
+
+export function patchThemeDetailBriefing(
+  detail: ThemeDetailRead,
+  topicId: number,
+  briefing: BriefingRead,
+): ThemeDetailRead {
+  let matched = false
+  const sections = detail.sections.map((section) => {
+    if (section.topic.id !== topicId) return section
+    matched = true
+    return { ...section, briefing }
+  })
+  if (!matched) return detail
+  const totalReadingTime = sections.reduce(
+    (sum, section) => sum + (section.briefing?.reading_time_min ?? 0),
+    0,
+  )
+  return {
+    ...detail,
+    sections,
+    total_reading_time_min: totalReadingTime,
+  }
 }
 
 export function saveSelection(selection: WorkspaceSelection | null): void {

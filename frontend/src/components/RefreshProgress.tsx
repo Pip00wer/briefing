@@ -10,6 +10,7 @@ interface RefreshProgressProps {
   errorEvent: SseErrorEvent | null
   onDismissNotice: () => void
   batchProgress?: BatchRefreshProgress | null
+  batchLabel?: string
   onCancelBatch?: () => void
 }
 
@@ -56,6 +57,7 @@ export function RefreshProgress({
   errorEvent,
   onDismissNotice,
   batchProgress = null,
+  batchLabel = 'Tout actualiser',
   onCancelBatch,
 }: RefreshProgressProps) {
   const isBatchActive = batchProgress !== null
@@ -83,7 +85,7 @@ export function RefreshProgress({
                 style={{ backgroundColor: 'var(--accent)' }}
               />
               <span className="font-medium">
-                Tout actualiser · {batchProgress.currentTopicName}
+                {batchLabel} · {batchProgress.currentTopicName}
               </span>
               <span className="text-xs font-medium" style={{ color: 'var(--accent)' }}>
                 {batchProgress.current}/{batchProgress.total}

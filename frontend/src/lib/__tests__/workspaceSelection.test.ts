@@ -3,9 +3,10 @@ import {
   getAllOrderedTopics,
   getStandaloneTopics,
   moveItemByDirection,
+  patchThemeDetailBriefing,
   resolveWorkspaceSelection,
 } from '../workspaceSelection'
-import type { ThemeRead, TopicRead } from '../../types/api'
+import type { BriefingRead, ThemeDetailRead, ThemeRead, TopicRead } from '../../types/api'
 
 function makeTopic(
   id: number,
@@ -87,5 +88,48 @@ describe('workspaceSelection helpers', () => {
     expect(resolveWorkspaceSelection([theme], [sub, solo])).toEqual({ kind: 'theme', id: 1 })
     expect(resolveWorkspaceSelection([], [solo])).toEqual({ kind: 'topic', id: 20 })
     expect(resolveWorkspaceSelection([], [])).toBeNull()
+  })
+
+  it('patches a single section briefing in ThemeDetailRead and recomputes total reading time', () => {
+    const sub1 = { ...makeTopic(11, 'Nationale', 1, 0), sources: [] }
+    const sub2 = { ...makeTopic(12, 'Internationale', 1, 1), sources: [] }
+    const existingBriefing: BriefingRead = {
+      id: 1,
+      topic_id: 11,
+      overview: 'Ancien',
+      reading_time_min: 2,
+      cards: [],
+      created_at: '2026-12-22T08:00:00Z',
+    }
+    const detail: ThemeDetailRead = {
+      id: 1,
+      name: 'Politique',
+      slug: 'politique',
+      is_public: false,
+      position: 0,
+      created_at: '2026-12-22T07:00:00Z',
+      sections: [
+        { topic: sub1, briefing: existingBriefing },
+        { topic: sub2, briefing: null },
+      ],
+      total_reading_time_min: 2,
+    }
+
+    const freshBriefing: BriefingRead = {
+      id: 2,
+      topic_id: 12,
+      overview: 'Monde',
+      reading_time_min: 3,
+      cards: [],
+      created_at: '2026-12-22T12:00:00Z',
+    }
+
+    const updated = patchThemeDetailBriefing(detail, 12, freshBriefing)
+    expect(updated.total_reading_time_min).toBe(5)
+    expect(updated.sections[1].briefing).toEqual(freshBriefing)
+    expect(updated.sections[0].briefing).toEqual(existingBriefing)
+
+    // Unrelated topic returns same reference unchanged
+    expect(patchThemeDetailBriefing(detail, 999, freshBriefing)).toBe(detail)
   })
 })
