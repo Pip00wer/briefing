@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { BatchRefreshProgress } from '../lib/batchRefresh'
 import { formatShortDate } from '../lib/security'
-import { useCollapsibleSections } from '../lib/useCollapsibleSections'
+import {
+  OVERVIEW_PAGE_KEY,
+  getThemePanelId,
+  getThemeTabId,
+} from '../lib/themePagination'
+import { useThemePagination } from '../lib/useThemePagination'
 import type {
   BriefingCard,
   SseErrorEvent,
@@ -10,15 +15,14 @@ import type {
   ThemeDetailRead,
 } from '../types/api'
 import { BriefingView } from './BriefingView'
-import {
-  ChevronDownIcon,
-  ChevronRightIcon,
-  GlobeIcon,
-  PlusIcon,
-  RefreshIcon,
-  TrashIcon,
-} from './Icons'
+import { GlobeIcon, PlusIcon, RefreshIcon, TrashIcon } from './Icons'
 import { RefreshProgress } from './RefreshProgress'
+import {
+  ThemeOverviewPanel,
+  ThemePageFooter,
+  ThemeRubricsNav,
+  type ThemePagerSectionSummary,
+} from './ThemeEditorialPager'
 
 export interface SectionRefreshFeedback {
   topicId: number
@@ -95,13 +99,10 @@ export function ThemeView({
     () => theme.sections.map((section) => section.topic.id),
     [theme.sections],
   )
-  const {
-    collapsedKeys: collapsedSections,
-    toggleSection,
-    expandSection,
-    areAllCollapsed,
-    toggleAllSections,
-  } = useCollapsibleSections(allSectionIds, theme.id)
+  const pagination = useThemePagination({
+    sectionKeys: allSectionIds,
+    storageScope: `private:${theme.id}`,
+  })
 
   // Reset transient inline UI states when switching themes.
   useEffect(() => {
@@ -109,15 +110,6 @@ export function ThemeView({
     setConfirmingDelete(false)
     setCopiedPublicUrl(false)
   }, [theme.id])
-
-  // Auto-expand any section currently streaming so cards appear live.
-  useEffect(() => {
-    const activeTopicId =
-      streamingTopicId ?? (isBatchRefreshing ? (batchProgress?.currentTopicId ?? null) : null)
-    if (activeTopicId === null) return
-    if (!theme.sections.some((section) => section.topic.id === activeTopicId)) return
-    expandSection(activeTopicId)
-  }, [streamingTopicId, isBatchRefreshing, batchProgress, theme.sections, expandSection])
 
   const handleRenameSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -143,6 +135,213 @@ export function ThemeView({
   ).length
   const hasPrivateSubtopics = theme.sections.some((section) => !section.topic.is_public)
   const activeBatchTopicId = isBatchRefreshing ? (batchProgress?.currentTopicId ?? null) : null
+  const idPrefix = `theme-${theme.id}`
+
+  const sectionSummaries: ThemePagerSectionSummary<number>[] = useMemo(
+    () =>
+      theme.sections.map((section, idx) => ({
+        key: section.topic.id,
+        numberLabel: String(idx + 1).padStart(2, '0'),
+        name: section.topic.name,
+        isPublic: section.topic.is_public,
+        readingTimeMin: section.briefing ? section.briefing.reading_time_min : null,
+        createdAt: section.briefing ? section.briefing.created_at : null,
+        overview: section.briefing ? section.briefing.overview : null,
+        isLive:
+          streamingTopicId === section.topic.id || activeBatchTopicId === section.topic.id,
+        hasError:
+          sectionFeedback !== null &&
+          sectionFeedback.topicId === section.topic.id &&
+          sectionFeedback.errorEvent !== null,
+      })),
+    [theme.sections, streamingTopicId, activeBatchTopicId, sectionFeedback],
+  )
+
+  const slideAnimationClass =
+    pagination.slideDirection === 'next'
+      ? 'theme-page-enter-next'
+      : pagination.slideDirection === 'prev'
+        ? 'theme-page-enter-prev'
+        : ''
+
+  const activeSectionEntry = useMemo(() => {
+    if (pagination.activeKey === OVERVIEW_PAGE_KEY) return null
+    const idx = theme.sections.findIndex((section) => section.topic.id === pagination.activeKey)
+    if (idx === -1) return null
+    return { section: theme.sections[idx], idx }
+  }, [pagination.activeKey, theme.sections])
+
+  const renderSectionContent = (
+    section: ThemeDetailRead['sections'][number],
+    idx: number,
+  ) => {
+    const { topic, briefing } = section
+    const isStreamingThisSection = streamingTopicId === topic.id
+    const isBatchTargetSection = activeBatchTopicId === topic.id
+    const isSectionLive = isStreamingThisSection || isBatchTargetSection
+    const hasSectionFeedback =
+      sectionFeedback !== null && sectionFeedback.topicId === topic.id
+
+    return (
+      <>
+        <header
+          className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3.5 sm:px-7"
+          style={{
+            borderColor: 'var(--border-rule)',
+            backgroundColor: 'var(--bg-subtle)',
+          }}
+        >
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className="font-editorial text-xs font-bold tracking-widest select-none"
+                style={{ color: 'var(--accent)' }}
+              >
+                {String(idx + 1).padStart(2, '0')}
+              </span>
+              <button
+                type="button"
+                onClick={() => onOpenSubtopic(topic.id)}
+                className="font-editorial truncate text-xl font-bold tracking-tight hover:text-[var(--accent)] cursor-pointer sm:text-2xl"
+                style={{ color: 'var(--ink-primary)' }}
+              >
+                {topic.name}
+              </button>
+              {topic.is_public && (
+                <GlobeIcon
+                  className="h-3.5 w-3.5 shrink-0"
+                  style={{ color: 'var(--accent)' }}
+                  aria-label="Sous-thème public"
+                />
+              )}
+              {isSectionLive && (
+                <span
+                  className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full"
+                  style={{ backgroundColor: 'var(--accent)' }}
+                  aria-label="Actualisation en cours"
+                />
+              )}
+            </div>
+
+            <div
+              className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]"
+              style={{ color: 'var(--ink-muted)' }}
+            >
+              <span>1–{topic.max_cards} cartes</span>
+              {briefing ? (
+                <>
+                  <span>·</span>
+                  <span>{briefing.reading_time_min} min</span>
+                  <span>·</span>
+                  <span>{formatShortDate(briefing.created_at)}</span>
+                </>
+              ) : (
+                <>
+                  <span>·</span>
+                  <span>Aucune édition</span>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {pagination.isPaged && (
+              <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                Page {idx + 1}/{theme.sections.length}
+              </span>
+            )}
+
+            <button
+              type="button"
+              onClick={() => onOpenSubtopic(topic.id)}
+              title={`Gérer les sources, l’historique et les réglages de « ${topic.name} »`}
+              className="text-xs underline underline-offset-4 transition-colors hover:text-[var(--accent)] cursor-pointer"
+              style={{ color: 'var(--ink-muted)' }}
+            >
+              Gérer
+            </button>
+
+            {isStreamingThisSection ? (
+              <button
+                type="button"
+                onClick={onCancelSectionStream}
+                className="rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer"
+                style={{
+                  borderColor: 'var(--accent)',
+                  color: 'var(--accent)',
+                  backgroundColor: 'var(--bg-surface)',
+                }}
+              >
+                Arrêter
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onRefreshSection(topic.id)}
+                disabled={topic.sources.length === 0 || isAnyRefreshRunning}
+                title={
+                  topic.sources.length === 0
+                    ? 'Ajoutez au moins une source à ce sous-thème via Gérer'
+                    : isAnyRefreshRunning
+                      ? 'Une actualisation est déjà en cours'
+                      : `Actualiser « ${topic.name} »`
+                }
+                className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+                style={{
+                  borderColor: 'var(--border-rule)',
+                  backgroundColor: 'var(--bg-surface)',
+                  color: 'var(--ink-primary)',
+                }}
+              >
+                <RefreshIcon className="h-3 w-3" />
+                <span>Actualiser</span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        {(isStreamingThisSection || hasSectionFeedback) && (
+          <div className="px-5 pt-4 sm:px-7">
+            <RefreshProgress
+              isStreaming={isStreamingThisSection}
+              statusEvent={isStreamingThisSection ? statusEvent : null}
+              sourceEvents={
+                isStreamingThisSection ? sourceEvents : (sectionFeedback?.sourceEvents ?? [])
+              }
+              noticeMessage={
+                isStreamingThisSection ? null : (sectionFeedback?.noticeMessage ?? null)
+              }
+              errorEvent={
+                isStreamingThisSection ? null : (sectionFeedback?.errorEvent ?? null)
+              }
+              onDismissNotice={onDismissSectionFeedback}
+            />
+          </div>
+        )}
+
+        <BriefingView
+          topicName={topic.name}
+          briefing={briefing}
+          streamingCards={isSectionLive ? streamingCards : []}
+          isStreaming={isSectionLive}
+          embedded
+        />
+
+        {!briefing && !isSectionLive && (
+          <div className="-mt-3 pb-7 text-center">
+            <button
+              type="button"
+              onClick={() => onOpenSubtopic(topic.id, { openSources: true })}
+              className="text-xs font-medium underline underline-offset-4 transition-colors hover:text-[var(--accent)] cursor-pointer"
+              style={{ color: 'var(--accent)' }}
+            >
+              Configurer les sources de « {topic.name} » →
+            </button>
+          </div>
+        )}
+      </>
+    )
+  }
 
   return (
     <div>
@@ -432,268 +631,66 @@ export function ThemeView({
           </button>
         </section>
       ) : (
-        <div className="space-y-6">
-          {/* Anchored Table of Contents */}
-          <nav
-            aria-label="Sommaire du thème"
-            className="rounded-xl border px-5 py-4"
+        <div>
+          {pagination.isPaged && (
+            <ThemeRubricsNav
+              idPrefix={idPrefix}
+              ariaLabel="Sommaire du thème"
+              sections={sectionSummaries}
+              activeKey={pagination.activeKey}
+              tabsRef={pagination.tabsRef}
+              activeTabRef={pagination.activeTabRef}
+              onSelectPage={(key) => pagination.goToPage(key)}
+            />
+          )}
+
+          <section
+            key={String(pagination.activeKey)}
+            role={pagination.isPaged ? 'tabpanel' : undefined}
+            id={pagination.isPaged ? getThemePanelId(idPrefix, pagination.activeKey) : undefined}
+            aria-labelledby={
+              pagination.isPaged ? getThemeTabId(idPrefix, pagination.activeKey) : undefined
+            }
+            onTouchStart={pagination.isPaged ? pagination.touchHandlers.onTouchStart : undefined}
+            onTouchEnd={pagination.isPaged ? pagination.touchHandlers.onTouchEnd : undefined}
+            className={`overflow-hidden rounded-xl border touch-pan-y ${slideAnimationClass}`}
             style={{
-              borderColor: 'var(--border-rule)',
+              borderColor:
+                activeSectionEntry &&
+                (streamingTopicId === activeSectionEntry.section.topic.id ||
+                  activeBatchTopicId === activeSectionEntry.section.topic.id)
+                  ? 'var(--accent)'
+                  : 'var(--border-rule)',
               backgroundColor: 'var(--bg-surface)',
             }}
           >
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <span
-                className="text-xs font-semibold tracking-wider uppercase"
-                style={{ color: 'var(--ink-muted)' }}
-              >
-                Sommaire de l’édition
-              </span>
-              <button
-                type="button"
-                onClick={toggleAllSections}
-                className="text-xs underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
-                style={{ color: 'var(--ink-muted)' }}
-              >
-                {areAllCollapsed ? 'Tout déplier' : 'Tout replier'}
-              </button>
-            </div>
+            {pagination.isPaged && pagination.activeKey === OVERVIEW_PAGE_KEY ? (
+              <ThemeOverviewPanel
+                sections={sectionSummaries}
+                onOpenSection={(topicId) =>
+                  pagination.goToPage(topicId, { scrollToTop: true })
+                }
+              />
+            ) : activeSectionEntry ? (
+              renderSectionContent(activeSectionEntry.section, activeSectionEntry.idx)
+            ) : (
+              renderSectionContent(theme.sections[0], 0)
+            )}
 
-            <div className="grid gap-2 sm:grid-cols-2">
-              {theme.sections.map((section, idx) => {
-                const { topic, briefing } = section
-                const isLive =
-                  streamingTopicId === topic.id || activeBatchTopicId === topic.id
-                return (
-                  <a
-                    key={topic.id}
-                    href={`#section-${topic.id}`}
-                    onClick={() => expandSection(topic.id)}
-                    className="group flex items-center justify-between gap-3 rounded-lg border px-3 py-2 text-xs transition-colors hover:border-[var(--accent)]"
-                    style={{
-                      borderColor: isLive ? 'var(--accent)' : 'var(--border-rule)',
-                      backgroundColor: isLive ? 'var(--accent-soft)' : 'var(--bg-paper)',
-                    }}
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span
-                        className="font-editorial text-[11px] tracking-widest select-none"
-                        style={{ color: 'var(--accent)' }}
-                      >
-                        {String(idx + 1).padStart(2, '0')}
-                      </span>
-                      <span
-                        className="truncate font-medium group-hover:text-[var(--accent)]"
-                        style={{ color: 'var(--ink-primary)' }}
-                      >
-                        {topic.name}
-                      </span>
-                      {isLive && (
-                        <span
-                          className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full"
-                          style={{ backgroundColor: 'var(--accent)' }}
-                          aria-label="Actualisation en cours"
-                        />
-                      )}
-                    </div>
-
-                    <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                      {briefing
-                        ? `${briefing.reading_time_min} min · ${formatShortDate(briefing.created_at)}`
-                        : 'Aucune édition'}
-                    </span>
-                  </a>
-                )
-              })}
-            </div>
-          </nav>
-
-          {/* Collapsible Subtopic Sections */}
-          {theme.sections.map((section, idx) => {
-            const { topic, briefing } = section
-            const isCollapsed = collapsedSections.has(topic.id)
-            const isStreamingThisSection = streamingTopicId === topic.id
-            const isBatchTargetSection = activeBatchTopicId === topic.id
-            const isSectionLive = isStreamingThisSection || isBatchTargetSection
-            const hasSectionFeedback =
-              sectionFeedback !== null && sectionFeedback.topicId === topic.id
-
-            return (
-              <section
-                key={topic.id}
-                id={`section-${topic.id}`}
-                className="scroll-mt-6 overflow-hidden rounded-xl border"
-                style={{
-                  borderColor: isSectionLive ? 'var(--accent)' : 'var(--border-rule)',
-                  backgroundColor: 'var(--bg-surface)',
-                }}
-              >
-                <header
-                  className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3.5 sm:px-6"
-                  style={{
-                    borderColor: isCollapsed ? 'transparent' : 'var(--border-rule)',
-                    backgroundColor: 'var(--bg-subtle)',
-                  }}
-                >
-                  <div className="flex min-w-0 flex-1 items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => toggleSection(topic.id)}
-                      aria-expanded={!isCollapsed}
-                      aria-label={
-                        isCollapsed
-                          ? `Déplier la section ${topic.name}`
-                          : `Replier la section ${topic.name}`
-                      }
-                      className="rounded p-1 hover:opacity-80 cursor-pointer"
-                      style={{ color: 'var(--ink-muted)' }}
-                    >
-                      {isCollapsed ? (
-                        <ChevronRightIcon className="h-4 w-4" />
-                      ) : (
-                        <ChevronDownIcon className="h-4 w-4" />
-                      )}
-                    </button>
-
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className="font-editorial text-xs tracking-widest select-none"
-                          style={{ color: 'var(--accent)' }}
-                        >
-                          {String(idx + 1).padStart(2, '0')}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => onOpenSubtopic(topic.id)}
-                          className="font-editorial truncate text-xl font-bold tracking-tight hover:text-[var(--accent)] cursor-pointer"
-                          style={{ color: 'var(--ink-primary)' }}
-                        >
-                          {topic.name}
-                        </button>
-                        {topic.is_public && (
-                          <GlobeIcon
-                            className="h-3.5 w-3.5 shrink-0"
-                            style={{ color: 'var(--accent)' }}
-                            aria-label="Sous-thème public"
-                          />
-                        )}
-                      </div>
-
-                      <div
-                        className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]"
-                        style={{ color: 'var(--ink-muted)' }}
-                      >
-                        <span>1–{topic.max_cards} cartes</span>
-                        {briefing ? (
-                          <>
-                            <span>·</span>
-                            <span>{briefing.reading_time_min} min</span>
-                            <span>·</span>
-                            <span>{formatShortDate(briefing.created_at)}</span>
-                          </>
-                        ) : (
-                          <>
-                            <span>·</span>
-                            <span>Aucune édition</span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => onOpenSubtopic(topic.id, { openSources: true })}
-                      className="rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
-                      style={{
-                        borderColor: 'var(--border-rule)',
-                        backgroundColor: 'var(--bg-surface)',
-                        color: 'var(--ink-secondary)',
-                      }}
-                    >
-                      Sources ({topic.sources.length})
-                    </button>
-
-                    {isStreamingThisSection ? (
-                      <button
-                        type="button"
-                        onClick={onCancelSectionStream}
-                        className="rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer"
-                        style={{
-                          borderColor: 'var(--accent)',
-                          color: 'var(--accent)',
-                          backgroundColor: 'var(--bg-surface)',
-                        }}
-                      >
-                        Arrêter
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => onRefreshSection(topic.id)}
-                        disabled={topic.sources.length === 0 || isAnyRefreshRunning}
-                        title={
-                          topic.sources.length === 0
-                            ? 'Ajoutez au moins une source à ce sous-thème'
-                            : isAnyRefreshRunning
-                              ? 'Une actualisation est déjà en cours'
-                              : `Actualiser « ${topic.name} »`
-                        }
-                        className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
-                        style={{
-                          borderColor: 'var(--border-rule)',
-                          backgroundColor: 'var(--bg-surface)',
-                          color: 'var(--ink-primary)',
-                        }}
-                      >
-                        <RefreshIcon className="h-3 w-3" />
-                        <span>Actualiser</span>
-                      </button>
-                    )}
-                  </div>
-                </header>
-
-                {!isCollapsed && (
-                  <div>
-                    {(isStreamingThisSection || hasSectionFeedback) && (
-                      <div className="px-5 pt-4 sm:px-7">
-                        <RefreshProgress
-                          isStreaming={isStreamingThisSection}
-                          statusEvent={isStreamingThisSection ? statusEvent : null}
-                          sourceEvents={
-                            isStreamingThisSection
-                              ? sourceEvents
-                              : (sectionFeedback?.sourceEvents ?? [])
-                          }
-                          noticeMessage={
-                            isStreamingThisSection
-                              ? null
-                              : (sectionFeedback?.noticeMessage ?? null)
-                          }
-                          errorEvent={
-                            isStreamingThisSection
-                              ? null
-                              : (sectionFeedback?.errorEvent ?? null)
-                          }
-                          onDismissNotice={onDismissSectionFeedback}
-                        />
-                      </div>
-                    )}
-
-                    <BriefingView
-                      topicName={topic.name}
-                      briefing={briefing}
-                      streamingCards={isSectionLive ? streamingCards : []}
-                      isStreaming={isSectionLive}
-                      embedded
-                    />
-                  </div>
-                )}
-              </section>
-            )
-          })}
+            {pagination.isPaged && (
+              <ThemePageFooter
+                sections={sectionSummaries}
+                prevKey={pagination.prevKey}
+                nextKey={pagination.nextKey}
+                subtopicPosition={pagination.subtopicPosition}
+                totalSubtopics={pagination.totalSubtopics}
+                onNavigate={(key) => pagination.goToPage(key, { scrollToTop: true })}
+                onBackToOverview={() =>
+                  pagination.goToPage(OVERVIEW_PAGE_KEY, { scrollToTop: true })
+                }
+              />
+            )}
+          </section>
         </div>
       )}
     </div>

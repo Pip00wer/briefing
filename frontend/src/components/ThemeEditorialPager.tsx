@@ -1,6 +1,11 @@
 import type { RefObject } from 'react'
 import { formatShortDate } from '../lib/security'
-import { OVERVIEW_PAGE_KEY, type ThemePageKey } from '../lib/themePagination'
+import {
+  OVERVIEW_PAGE_KEY,
+  getThemePanelId,
+  getThemeTabId,
+  type ThemePageKey,
+} from '../lib/themePagination'
 import { AlertTriangleIcon, GlobeIcon } from './Icons'
 
 export interface ThemePagerSectionSummary<K extends string | number> {
@@ -13,14 +18,6 @@ export interface ThemePagerSectionSummary<K extends string | number> {
   overview: string | null
   isLive?: boolean
   hasError?: boolean
-}
-
-export function getThemeTabId(idPrefix: string, key: string | number): string {
-  return `${idPrefix}-tab-${String(key)}`
-}
-
-export function getThemePanelId(idPrefix: string, key: string | number): string {
-  return `${idPrefix}-panel-${String(key)}`
 }
 
 interface ThemeRubricsNavProps<K extends string | number> {

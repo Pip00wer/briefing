@@ -1,12 +1,23 @@
 import { useMemo } from 'react'
 import { clonePublicTheme, getPublicThemeBriefing } from '../lib/api'
 import { formatShortDate } from '../lib/security'
-import { useCollapsibleSections } from '../lib/useCollapsibleSections'
+import {
+  OVERVIEW_PAGE_KEY,
+  getThemePanelId,
+  getThemeTabId,
+} from '../lib/themePagination'
 import { usePublicResource } from '../lib/usePublicResource'
+import { useThemePagination } from '../lib/useThemePagination'
 import type { PublicThemeBriefingRead, ThemeRead } from '../types/api'
 import { BriefingView } from './BriefingView'
-import { ChevronDownIcon, ChevronRightIcon, CopyIcon, GlobeIcon } from './Icons'
+import { CopyIcon, GlobeIcon } from './Icons'
 import { PublicSourcesBar } from './PublicSourcesBar'
+import {
+  ThemeOverviewPanel,
+  ThemePageFooter,
+  ThemeRubricsNav,
+  type ThemePagerSectionSummary,
+} from './ThemeEditorialPager'
 
 interface PublicThemePageProps {
   slug: string
@@ -42,13 +53,109 @@ export function PublicThemePage({
     () => data?.sections.map((section) => section.slug) ?? [],
     [data],
   )
-  const {
-    collapsedKeys: collapsedSections,
-    toggleSection,
-    expandSection,
-    areAllCollapsed,
-    toggleAllSections,
-  } = useCollapsibleSections(allSectionKeys, slug)
+  const pagination = useThemePagination({
+    sectionKeys: allSectionKeys,
+    storageScope: `public:${slug}`,
+  })
+
+  const idPrefix = `public-theme-${slug}`
+
+  const sectionSummaries: ThemePagerSectionSummary<string>[] = useMemo(
+    () =>
+      data?.sections.map((section, idx) => ({
+        key: section.slug,
+        numberLabel: String(idx + 1).padStart(2, '0'),
+        name: section.name,
+        readingTimeMin: section.briefing ? section.briefing.reading_time_min : null,
+        createdAt: section.briefing ? section.briefing.created_at : null,
+        overview: section.briefing ? section.briefing.overview : null,
+      })) ?? [],
+    [data],
+  )
+
+  const slideAnimationClass =
+    pagination.slideDirection === 'next'
+      ? 'theme-page-enter-next'
+      : pagination.slideDirection === 'prev'
+        ? 'theme-page-enter-prev'
+        : ''
+
+  const activeSectionEntry = useMemo(() => {
+    if (!data || pagination.activeKey === OVERVIEW_PAGE_KEY) return null
+    const idx = data.sections.findIndex((section) => section.slug === pagination.activeKey)
+    if (idx === -1) return null
+    return { section: data.sections[idx], idx }
+  }, [data, pagination.activeKey])
+
+  const renderSectionContent = (
+    section: PublicThemeBriefingRead['sections'][number],
+    idx: number,
+    totalSections: number,
+  ) => (
+    <>
+      <header
+        className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3.5 sm:px-7"
+        style={{
+          borderColor: 'var(--border-rule)',
+          backgroundColor: 'var(--bg-subtle)',
+        }}
+      >
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className="font-editorial text-xs font-bold tracking-widest select-none"
+              style={{ color: 'var(--accent)' }}
+            >
+              {String(idx + 1).padStart(2, '0')}
+            </span>
+            <h2
+              className="font-editorial truncate text-xl font-bold tracking-tight sm:text-2xl"
+              style={{ color: 'var(--ink-primary)' }}
+            >
+              {section.name}
+            </h2>
+          </div>
+
+          <div
+            className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]"
+            style={{ color: 'var(--ink-muted)' }}
+          >
+            <span>1–{section.max_cards} cartes</span>
+            {section.briefing ? (
+              <>
+                <span>·</span>
+                <span>{section.briefing.reading_time_min} min</span>
+                <span>·</span>
+                <span>{formatShortDate(section.briefing.created_at)}</span>
+              </>
+            ) : (
+              <>
+                <span>·</span>
+                <span>Aucune édition</span>
+              </>
+            )}
+          </div>
+        </div>
+
+        {pagination.isPaged && (
+          <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+            Page {idx + 1}/{totalSections}
+          </span>
+        )}
+      </header>
+
+      <PublicSourcesBar
+        sources={section.sources}
+        className="flex flex-wrap items-center gap-2 border-b px-5 py-3 text-xs sm:px-7"
+        style={{
+          borderColor: 'var(--border-rule)',
+          color: 'var(--ink-muted)',
+        }}
+      />
+
+      <BriefingView topicName={section.name} briefing={section.briefing} embedded />
+    </>
+  )
 
   return (
     <div>
@@ -199,173 +306,75 @@ export function PublicThemePage({
               </p>
             </section>
           ) : (
-            <div className="space-y-6">
-              {/* Anchored Table of Contents */}
-              <nav
-                aria-label="Sommaire du thème public"
-                className="rounded-xl border px-5 py-4"
+            <div>
+              {pagination.isPaged && (
+                <ThemeRubricsNav
+                  idPrefix={idPrefix}
+                  ariaLabel="Sommaire du thème public"
+                  sections={sectionSummaries}
+                  activeKey={pagination.activeKey}
+                  tabsRef={pagination.tabsRef}
+                  activeTabRef={pagination.activeTabRef}
+                  onSelectPage={(key) => pagination.goToPage(key)}
+                />
+              )}
+
+              <section
+                key={String(pagination.activeKey)}
+                role={pagination.isPaged ? 'tabpanel' : undefined}
+                id={
+                  pagination.isPaged
+                    ? getThemePanelId(idPrefix, pagination.activeKey)
+                    : undefined
+                }
+                aria-labelledby={
+                  pagination.isPaged
+                    ? getThemeTabId(idPrefix, pagination.activeKey)
+                    : undefined
+                }
+                onTouchStart={
+                  pagination.isPaged ? pagination.touchHandlers.onTouchStart : undefined
+                }
+                onTouchEnd={
+                  pagination.isPaged ? pagination.touchHandlers.onTouchEnd : undefined
+                }
+                className={`overflow-hidden rounded-xl border touch-pan-y ${slideAnimationClass}`}
                 style={{
                   borderColor: 'var(--border-rule)',
                   backgroundColor: 'var(--bg-surface)',
                 }}
               >
-                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <span
-                    className="text-xs font-semibold tracking-wider uppercase"
-                    style={{ color: 'var(--ink-muted)' }}
-                  >
-                    Sommaire de l’édition
-                  </span>
-                  <button
-                    type="button"
-                    onClick={toggleAllSections}
-                    className="text-xs underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
-                    style={{ color: 'var(--ink-muted)' }}
-                  >
-                    {areAllCollapsed ? 'Tout déplier' : 'Tout replier'}
-                  </button>
-                </div>
+                {pagination.isPaged && pagination.activeKey === OVERVIEW_PAGE_KEY ? (
+                  <ThemeOverviewPanel
+                    sections={sectionSummaries}
+                    onOpenSection={(sectionSlug) =>
+                      pagination.goToPage(sectionSlug, { scrollToTop: true })
+                    }
+                  />
+                ) : activeSectionEntry ? (
+                  renderSectionContent(
+                    activeSectionEntry.section,
+                    activeSectionEntry.idx,
+                    data.sections.length,
+                  )
+                ) : (
+                  renderSectionContent(data.sections[0], 0, data.sections.length)
+                )}
 
-                <div className="grid gap-2 sm:grid-cols-2">
-                  {data.sections.map((section, idx) => (
-                    <a
-                      key={section.slug}
-                      href={`#public-section-${section.slug}`}
-                      onClick={() => expandSection(section.slug)}
-                      className="group flex items-center justify-between gap-3 rounded-lg border px-3 py-2 text-xs transition-colors hover:border-[var(--accent)]"
-                      style={{
-                        borderColor: 'var(--border-rule)',
-                        backgroundColor: 'var(--bg-paper)',
-                      }}
-                    >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span
-                          className="font-editorial text-[11px] tracking-widest select-none"
-                          style={{ color: 'var(--accent)' }}
-                        >
-                          {String(idx + 1).padStart(2, '0')}
-                        </span>
-                        <span
-                          className="truncate font-medium group-hover:text-[var(--accent)]"
-                          style={{ color: 'var(--ink-primary)' }}
-                        >
-                          {section.name}
-                        </span>
-                      </div>
-
-                      <span
-                        className="shrink-0 text-[11px]"
-                        style={{ color: 'var(--ink-muted)' }}
-                      >
-                        {section.briefing
-                          ? `${section.briefing.reading_time_min} min · ${formatShortDate(section.briefing.created_at)}`
-                          : 'Aucune édition'}
-                      </span>
-                    </a>
-                  ))}
-                </div>
-              </nav>
-
-              {/* Public collapsible sections */}
-              {data.sections.map((section, idx) => {
-                const isCollapsed = collapsedSections.has(section.slug)
-                return (
-                  <section
-                    key={section.slug}
-                    id={`public-section-${section.slug}`}
-                    className="scroll-mt-6 overflow-hidden rounded-xl border"
-                    style={{
-                      borderColor: 'var(--border-rule)',
-                      backgroundColor: 'var(--bg-surface)',
-                    }}
-                  >
-                    <header
-                      className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3.5 sm:px-6"
-                      style={{
-                        borderColor: isCollapsed ? 'transparent' : 'var(--border-rule)',
-                        backgroundColor: 'var(--bg-subtle)',
-                      }}
-                    >
-                      <div className="flex min-w-0 flex-1 items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => toggleSection(section.slug)}
-                          aria-expanded={!isCollapsed}
-                          aria-label={
-                            isCollapsed
-                              ? `Déplier la section ${section.name}`
-                              : `Replier la section ${section.name}`
-                          }
-                          className="rounded p-1 hover:opacity-80 cursor-pointer"
-                          style={{ color: 'var(--ink-muted)' }}
-                        >
-                          {isCollapsed ? (
-                            <ChevronRightIcon className="h-4 w-4" />
-                          ) : (
-                            <ChevronDownIcon className="h-4 w-4" />
-                          )}
-                        </button>
-
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className="font-editorial text-xs tracking-widest select-none"
-                              style={{ color: 'var(--accent)' }}
-                            >
-                              {String(idx + 1).padStart(2, '0')}
-                            </span>
-                            <h2
-                              className="font-editorial truncate text-xl font-bold tracking-tight"
-                              style={{ color: 'var(--ink-primary)' }}
-                            >
-                              {section.name}
-                            </h2>
-                          </div>
-
-                          <div
-                            className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]"
-                            style={{ color: 'var(--ink-muted)' }}
-                          >
-                            <span>1–{section.max_cards} cartes</span>
-                            {section.briefing ? (
-                              <>
-                                <span>·</span>
-                                <span>{section.briefing.reading_time_min} min</span>
-                                <span>·</span>
-                                <span>{formatShortDate(section.briefing.created_at)}</span>
-                              </>
-                            ) : (
-                              <>
-                                <span>·</span>
-                                <span>Aucune édition</span>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    </header>
-
-                    {!isCollapsed && (
-                      <div>
-                        <PublicSourcesBar
-                          sources={section.sources}
-                          className="flex flex-wrap items-center gap-2 border-b px-5 py-3 text-xs sm:px-7"
-                          style={{
-                            borderColor: 'var(--border-rule)',
-                            color: 'var(--ink-muted)',
-                          }}
-                        />
-
-                        <BriefingView
-                          topicName={section.name}
-                          briefing={section.briefing}
-                          embedded
-                        />
-                      </div>
-                    )}
-                  </section>
-                )
-              })}
+                {pagination.isPaged && (
+                  <ThemePageFooter
+                    sections={sectionSummaries}
+                    prevKey={pagination.prevKey}
+                    nextKey={pagination.nextKey}
+                    subtopicPosition={pagination.subtopicPosition}
+                    totalSubtopics={pagination.totalSubtopics}
+                    onNavigate={(key) => pagination.goToPage(key, { scrollToTop: true })}
+                    onBackToOverview={() =>
+                      pagination.goToPage(OVERVIEW_PAGE_KEY, { scrollToTop: true })
+                    }
+                  />
+                )}
+              </section>
             </div>
           )}
         </div>

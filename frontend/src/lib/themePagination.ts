@@ -110,6 +110,14 @@ export function buildThemePageStorageKey(scope: string): string {
   return `${THEME_PAGE_STORAGE_PREFIX}${scope}`
 }
 
+export function getThemeTabId(idPrefix: string, key: string | number): string {
+  return `${idPrefix}-tab-${String(key)}`
+}
+
+export function getThemePanelId(idPrefix: string, key: string | number): string {
+  return `${idPrefix}-panel-${String(key)}`
+}
+
 export function loadSavedThemePageKey<K extends string | number>(
   scope: string,
   pages: readonly ThemePageKey<K>[],

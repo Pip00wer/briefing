@@ -84,16 +84,17 @@ describe('themePagination helpers', () => {
 
   it('ignores keyboard navigation when modifiers are active or focus is editable', () => {
     const noMods = { metaKey: false, ctrlKey: false, altKey: false, shiftKey: false }
-    expect(shouldIgnoreKeyboardNav(null, noMods)).toBe(false)
-    expect(shouldIgnoreKeyboardNav({ tagName: 'DIV' } as EventTarget, noMods)).toBe(false)
-    expect(shouldIgnoreKeyboardNav({ tagName: 'BUTTON' } as EventTarget, noMods)).toBe(false)
+    const target = (tagName: string, isContentEditable = false) =>
+      ({ tagName, isContentEditable }) as unknown as EventTarget
 
-    expect(shouldIgnoreKeyboardNav({ tagName: 'INPUT' } as EventTarget, noMods)).toBe(true)
-    expect(shouldIgnoreKeyboardNav({ tagName: 'textarea' } as EventTarget, noMods)).toBe(true)
-    expect(shouldIgnoreKeyboardNav({ tagName: 'SELECT' } as EventTarget, noMods)).toBe(true)
-    expect(
-      shouldIgnoreKeyboardNav({ tagName: 'DIV', isContentEditable: true } as EventTarget, noMods),
-    ).toBe(true)
+    expect(shouldIgnoreKeyboardNav(null, noMods)).toBe(false)
+    expect(shouldIgnoreKeyboardNav(target('DIV'), noMods)).toBe(false)
+    expect(shouldIgnoreKeyboardNav(target('BUTTON'), noMods)).toBe(false)
+
+    expect(shouldIgnoreKeyboardNav(target('INPUT'), noMods)).toBe(true)
+    expect(shouldIgnoreKeyboardNav(target('textarea'), noMods)).toBe(true)
+    expect(shouldIgnoreKeyboardNav(target('SELECT'), noMods)).toBe(true)
+    expect(shouldIgnoreKeyboardNav(target('DIV', true), noMods)).toBe(true)
 
     expect(shouldIgnoreKeyboardNav(null, { ...noMods, metaKey: true })).toBe(true)
     expect(shouldIgnoreKeyboardNav(null, { ...noMods, ctrlKey: true })).toBe(true)
