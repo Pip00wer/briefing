@@ -2,13 +2,16 @@
 
 import re
 from datetime import datetime
+from functools import lru_cache
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
 
 from app.utils import KeywordLang, normalize_source_url
 
 SourceTypeLiteral = Literal["rss", "github_release"]
+
+MAX_BRIEFING_CARDS = 5
 
 
 # ---------------------------------------------------------------------------
@@ -40,7 +43,26 @@ class BriefingOutput(BaseModel):
 
     overview: str = Field(min_length=1, max_length=600)
     reading_time_min: int = Field(ge=1, le=3)
-    cards: list[BriefingCard] = Field(min_length=1, max_length=5)
+    cards: list[BriefingCard] = Field(min_length=1, max_length=MAX_BRIEFING_CARDS)
+
+
+@lru_cache(maxsize=MAX_BRIEFING_CARDS)
+def build_briefing_output_model(max_cards: int) -> type[BriefingOutput]:
+    """Return a BriefingOutput variant whose ``cards`` list is capped at ``max_cards``.
+
+    ``max_cards >= 5`` returns the canonical ``BriefingOutput``. Smaller caps return a
+    cached subclass so it can be passed to Gemini as ``response_schema`` and still be
+    accepted anywhere a ``BriefingOutput`` is expected.
+    """
+    if max_cards < 1:
+        raise ValueError("max_cards must be >= 1")
+    if max_cards >= MAX_BRIEFING_CARDS:
+        return BriefingOutput
+    return create_model(
+        f"BriefingOutputMax{max_cards}",
+        __base__=BriefingOutput,
+        cards=(list[BriefingCard], Field(min_length=1, max_length=max_cards)),
+    )
 
 
 class BriefingRead(BaseModel):
@@ -191,19 +213,31 @@ class PublicSourceRead(BaseModel):
     title: str | None = None
 
 
+def _strip_required_name(value: str, label: str = "Topic") -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{label} name cannot be blank")
+    return cleaned
+
+
+def _strip_optional_name(value: str | None, label: str = "Topic") -> str | None:
+    if value is None:
+        return None
+    return _strip_required_name(value, label)
+
+
 class TopicCreate(BaseModel):
-    """Payload to create a new topic."""
+    """Payload to create a new topic (standalone, or as a subtopic of a theme)."""
 
     name: str = Field(min_length=1, max_length=120)
     is_public: bool = False
+    theme_id: int | None = None
+    max_cards: int | None = Field(default=None, ge=1, le=MAX_BRIEFING_CARDS)
 
     @field_validator("name")
     @classmethod
     def strip_name(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("Topic name cannot be blank")
-        return cleaned
+        return _strip_required_name(value)
 
 
 class TopicCloneRequest(BaseModel):
@@ -223,20 +257,21 @@ class TopicCloneRequest(BaseModel):
 
 
 class TopicUpdate(BaseModel):
-    """Payload to update an existing topic."""
+    """Payload to update an existing topic.
+
+    ``theme_id`` is only applied when explicitly present in the payload, so
+    ``{"theme_id": null}`` detaches the topic from its theme.
+    """
 
     name: str | None = Field(default=None, min_length=1, max_length=120)
     is_public: bool | None = None
+    theme_id: int | None = None
+    max_cards: int | None = Field(default=None, ge=1, le=MAX_BRIEFING_CARDS)
 
     @field_validator("name")
     @classmethod
     def strip_name(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("Topic name cannot be blank")
-        return cleaned
+        return _strip_optional_name(value)
 
 
 class TopicRead(BaseModel):
@@ -248,6 +283,9 @@ class TopicRead(BaseModel):
     is_public: bool
     source_count: int = 0
     created_at: datetime
+    theme_id: int | None = None
+    position: int = 0
+    max_cards: int = MAX_BRIEFING_CARDS
 
 
 class TopicDetailRead(TopicRead):
@@ -263,6 +301,116 @@ class PublicTopicBriefingRead(BaseModel):
     slug: str
     sources: list[PublicSourceRead] = Field(default_factory=list)
     briefing: BriefingRead | None = None
+
+
+class TopicsReorderPayload(BaseModel):
+    """Full ordered list of topic ids for one group (a theme, or standalone topics)."""
+
+    theme_id: int | None = None
+    topic_ids: list[int] = Field(min_length=1)
+
+
+# ---------------------------------------------------------------------------
+# Themes (2-level hierarchy: Theme -> subtopics -> sources)
+# ---------------------------------------------------------------------------
+
+
+class ThemeCreate(BaseModel):
+    """Payload to create a new theme."""
+
+    name: str = Field(min_length=1, max_length=120)
+    is_public: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        return _strip_required_name(value, "Theme")
+
+
+class ThemeUpdate(BaseModel):
+    """Payload to rename a theme and/or toggle its public read-only flag.
+
+    When ``apply_visibility_to_subtopics`` is true, the theme's resulting
+    ``is_public`` value is copied onto every subtopic it contains.
+    """
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    is_public: bool | None = None
+    apply_visibility_to_subtopics: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str | None) -> str | None:
+        return _strip_optional_name(value, "Theme")
+
+
+class ThemeCloneRequest(BaseModel):
+    """Optional payload when cloning a public theme into the user's workspace."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str | None) -> str | None:
+        return _strip_optional_name(value, "Theme")
+
+
+class ThemeRead(BaseModel):
+    """Theme summary with its ordered subtopics (used by the navigation sidebar)."""
+
+    id: int
+    name: str
+    slug: str
+    is_public: bool
+    position: int = 0
+    created_at: datetime
+    topic_count: int = 0
+    topics: list[TopicRead] = Field(default_factory=list)
+
+
+class ThemeSectionRead(BaseModel):
+    """One subtopic section of a composed theme edition."""
+
+    topic: TopicDetailRead
+    briefing: BriefingRead | None = None
+
+
+class ThemeDetailRead(BaseModel):
+    """Composed theme edition: latest cached briefing of each subtopic, in order."""
+
+    id: int
+    name: str
+    slug: str
+    is_public: bool
+    position: int = 0
+    created_at: datetime
+    sections: list[ThemeSectionRead] = Field(default_factory=list)
+    total_reading_time_min: int = 0
+
+
+class ThemesReorderPayload(BaseModel):
+    """Full ordered list of theme ids."""
+
+    theme_ids: list[int] = Field(min_length=1)
+
+
+class PublicThemeSectionRead(BaseModel):
+    """Public subtopic section of a shared theme (public sources only)."""
+
+    name: str
+    slug: str
+    max_cards: int = MAX_BRIEFING_CARDS
+    sources: list[PublicSourceRead] = Field(default_factory=list)
+    briefing: BriefingRead | None = None
+
+
+class PublicThemeBriefingRead(BaseModel):
+    """Read-only shared theme view (zero API cost)."""
+
+    name: str
+    slug: str
+    sections: list[PublicThemeSectionRead] = Field(default_factory=list)
+    total_reading_time_min: int = 0
 
 
 MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")

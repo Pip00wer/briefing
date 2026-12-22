@@ -17,7 +17,13 @@ from google.genai import types
 from pydantic import ValidationError
 
 from app.config import get_settings
-from app.schemas import BriefingCard, BriefingOutput, SourceRef
+from app.schemas import (
+    MAX_BRIEFING_CARDS,
+    BriefingCard,
+    BriefingOutput,
+    SourceRef,
+    build_briefing_output_model,
+)
 from app.services.fetcher import MAX_ITEM_CHARS, FetchedItem, FetchResult, truncate_text
 from app.utils import normalize_article_url
 
@@ -99,14 +105,14 @@ _RETRY_DELAY_PATTERN = re.compile(
 _GEMINI_3_PLUS_RE = re.compile(r"^gemini-(?:[3-9]|\d{2,})(?:[.\-]|$)")
 _GEMINI_NO_THINKING_RE = re.compile(r"^gemini-(?:1\.|2\.0)(?:[.\-]|$)")
 
-SYSTEM_INSTRUCTION = """\
+_SYSTEM_INSTRUCTION_TEMPLATE = """\
 Tu es rédacteur en chef d'un journal personnel éphémère lisible en 3 minutes.
 Ta mission est de synthétiser des extraits de sources publiques en français clair, \
 concis et factuel, même si les sources originales sont en anglais.
 
 Règles éditoriales strictes :
 1. Fusion multi-sources : regroupe tous les extraits traitant du même fait dans une \
-seule carte au lieu de lister un article par carte (1 à 5 cartes maximum).
+seule carte au lieu de lister un article par carte (1 à {max_cards} cartes maximum).{focus_rule}
 2. Structure de chaque carte :
    - `title` : titre factuel et concis (style presse).
    - `bullets` : 2 à 3 puces courtes et informatives pour une lecture rapide.
@@ -124,6 +130,32 @@ chapô RSS comme un simple signal à croiser avec les sources ouvertes du même 
 Ne jamais inventer ni extrapoler le contenu derrière le paywall.
 6. Estimation : renseigne `overview` (1 à 2 phrases) et `reading_time_min` (1 à 3).
 """
+
+_CONCISE_FOCUS_RULE = (
+    "\n   Mode concis : ne retiens que les {max_cards} faits les plus importants "
+    "et ignore les sujets secondaires."
+)
+
+
+def resolve_max_cards(max_cards: int | None) -> int:
+    """Clamp a configured card cap into the supported ``1..MAX_BRIEFING_CARDS`` range."""
+    if max_cards is None:
+        return MAX_BRIEFING_CARDS
+    return max(1, min(MAX_BRIEFING_CARDS, int(max_cards)))
+
+
+def build_system_instruction(max_cards: int = MAX_BRIEFING_CARDS) -> str:
+    """Render the editorial system prompt for a given maximum number of cards."""
+    resolved = resolve_max_cards(max_cards)
+    focus_rule = (
+        _CONCISE_FOCUS_RULE.format(max_cards=resolved)
+        if resolved < MAX_BRIEFING_CARDS
+        else ""
+    )
+    return _SYSTEM_INSTRUCTION_TEMPLATE.format(max_cards=resolved, focus_rule=focus_rule)
+
+
+SYSTEM_INSTRUCTION = build_system_instruction(MAX_BRIEFING_CARDS)
 
 
 # ---------------------------------------------------------------------------
@@ -645,9 +677,13 @@ async def summarize_items(
     client: Any | None = None,
     max_retries: int = MAX_OUTPUT_RETRIES,
     max_items: int | None = MAX_PROMPT_ITEMS,
+    max_cards: int = MAX_BRIEFING_CARDS,
     on_attempt: Callable[[GeminiAttemptLog], None] | None = None,
 ) -> BriefingOutput | None:
     """Synthesize FetchedItem entries into a validated BriefingOutput.
+
+    ``max_cards`` caps the number of cards both in the prompt and in the enforced
+    ``response_schema`` (concise subtopics typically use 3, standalone topics 5).
 
     Returns ``None`` immediately (without checking the API key or calling Gemini)
     when ``items`` is empty so incremental refreshes incur zero unnecessary cost.
@@ -676,10 +712,12 @@ async def summarize_items(
         active_client = client
 
     thinking_config = build_thinking_config(resolved_model, settings.gemini_thinking_budget)
+    resolved_max_cards = resolve_max_cards(max_cards)
+    output_model = build_briefing_output_model(resolved_max_cards)
     config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_INSTRUCTION,
+        system_instruction=build_system_instruction(resolved_max_cards),
         response_mime_type="application/json",
-        response_schema=BriefingOutput,
+        response_schema=output_model,
         temperature=0.2,
         thinking_config=thinking_config,
     )
@@ -702,7 +740,7 @@ async def summarize_items(
 
         try:
             raw_json = _extract_response_text(response)
-            parsed = BriefingOutput.model_validate_json(raw_json)
+            parsed = output_model.model_validate_json(raw_json)
             return _reconcile_output(parsed, effective_items)
         except (ValidationError, ValueError) as exc:
             last_validation_error = _sanitize_error_message(str(exc), resolved_key)

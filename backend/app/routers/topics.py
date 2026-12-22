@@ -1,11 +1,20 @@
-"""CRUD router for topics and attached shared sources."""
+"""CRUD router for topics (standalone or subtopics of a theme) and attached shared sources."""
+
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Response, status
 from sqlalchemy import func
-from sqlmodel import Session, select
+from sqlmodel import Session, SQLModel, select
 
 from app.database import EngineDep, SessionDep
-from app.models import Source, Topic, TopicSource
+from app.models import (
+    DEFAULT_SUBTOPIC_MAX_CARDS,
+    DEFAULT_TOPIC_MAX_CARDS,
+    Source,
+    Theme,
+    Topic,
+    TopicSource,
+)
 from app.schemas import (
     SourceAttach,
     SourceDiscoverRequest,
@@ -16,6 +25,7 @@ from app.schemas import (
     TopicCreate,
     TopicDetailRead,
     TopicRead,
+    TopicsReorderPayload,
     TopicUpdate,
 )
 from app.services import ai_models, discoverer, summarizer
@@ -24,19 +34,33 @@ from app.utils import build_google_news_rss_url, normalize_source_url, slugify
 router = APIRouter(prefix="/topics", tags=["topics"])
 
 
-def generate_unique_slug(session: Session, name: str, exclude_topic_id: int | None = None) -> str:
-    """Return a unique ASCII slug derived from name."""
-    base = slugify(name)[:128].strip("-") or "topic"
+def generate_unique_model_slug(
+    session: Session,
+    model: type[SQLModel],
+    name: str,
+    *,
+    exclude_id: int | None = None,
+    fallback: str = "topic",
+) -> str:
+    """Return a unique ASCII slug derived from name within ``model``'s slug column."""
+    base = slugify(name)[:128].strip("-") or fallback
+    slug_col: Any = model.slug  # type: ignore[attr-defined]
+    id_col: Any = model.id  # type: ignore[attr-defined]
     candidate = base
     suffix = 2
     while True:
-        stmt = select(Topic.id).where(Topic.slug == candidate)
-        if exclude_topic_id is not None:
-            stmt = stmt.where(Topic.id != exclude_topic_id)
+        stmt = select(id_col).where(slug_col == candidate)
+        if exclude_id is not None:
+            stmt = stmt.where(id_col != exclude_id)
         if session.exec(stmt).first() is None:
             return candidate
         candidate = f"{base}-{suffix}"
         suffix += 1
+
+
+def generate_unique_slug(session: Session, name: str, exclude_topic_id: int | None = None) -> str:
+    """Return a unique ASCII topic slug derived from name."""
+    return generate_unique_model_slug(session, Topic, name, exclude_id=exclude_topic_id)
 
 
 def _get_topic_or_404(session: Session, topic_id: int) -> Topic:
@@ -44,6 +68,62 @@ def _get_topic_or_404(session: Session, topic_id: int) -> Topic:
     if topic is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Topic not found")
     return topic
+
+
+def get_theme_or_404(session: Session, theme_id: int) -> Theme:
+    theme = session.get(Theme, theme_id)
+    if theme is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Theme not found")
+    return theme
+
+
+def topic_group_filter(theme_id: int | None) -> Any:
+    """SQL filter selecting the ordering group of a topic (a theme, or standalone topics)."""
+    if theme_id is None:
+        return Topic.theme_id.is_(None)  # type: ignore[union-attr]
+    return Topic.theme_id == theme_id
+
+
+def next_topic_position(session: Session, theme_id: int | None) -> int:
+    """Return the position placing a topic at the end of its group."""
+    current_max = session.exec(
+        select(func.max(Topic.position)).where(topic_group_filter(theme_id))
+    ).one()
+    return 0 if current_max is None else int(current_max) + 1
+
+
+def topic_ordering() -> tuple[Any, ...]:
+    """Stable display ordering for topics inside a group."""
+    return (Topic.position.asc(), Topic.created_at.asc(), Topic.id.asc())  # type: ignore[union-attr]
+
+
+def count_topic_sources(session: Session, topic_id: int) -> int:
+    return int(
+        session.exec(
+            select(func.count(TopicSource.source_id)).where(TopicSource.topic_id == topic_id)
+        ).one()
+    )
+
+
+def to_topic_read(topic: Topic, *, source_count: int) -> TopicRead:
+    return TopicRead(
+        id=topic.id,  # type: ignore[arg-type]
+        name=topic.name,
+        slug=topic.slug,
+        is_public=topic.is_public,
+        source_count=source_count,
+        created_at=topic.created_at,
+        theme_id=topic.theme_id,
+        position=topic.position,
+        max_cards=topic.max_cards,
+    )
+
+
+def to_topic_detail_read(topic: Topic, *, sources: list[SourceRead]) -> TopicDetailRead:
+    return TopicDetailRead(
+        **to_topic_read(topic, source_count=len(sources)).model_dump(),
+        sources=sources,
+    )
 
 
 def to_source_read(source: Source, *, is_private: bool) -> SourceRead:
@@ -72,64 +152,99 @@ def _get_topic_sources(session: Session, topic_id: int) -> list[SourceRead]:
     return [to_source_read(source, is_private=is_private) for source, is_private in rows]
 
 
-@router.get("", response_model=list[TopicRead])
-def list_topics(session: SessionDep) -> list[TopicRead]:
-    """List all topics with their attached source count (no unread counters)."""
+def get_topic_sources(session: Session, topic_id: int) -> list[SourceRead]:
+    """Public alias used by sibling routers (themes) to load a topic's sources."""
+    return _get_topic_sources(session, topic_id)
+
+
+def list_topics_with_counts(session: Session) -> list[tuple[Topic, int]]:
+    """Return every topic with its attached source count, in display order."""
     stmt = (
         select(Topic, func.count(TopicSource.source_id))
         .outerjoin(TopicSource, TopicSource.topic_id == Topic.id)
         .group_by(Topic.id)
-        .order_by(Topic.created_at.desc(), Topic.id.desc())
+        .order_by(*topic_ordering())
     )
-    rows = session.exec(stmt).all()
+    return [(topic, int(count)) for topic, count in session.exec(stmt).all()]
+
+
+@router.get("", response_model=list[TopicRead])
+def list_topics(session: SessionDep) -> list[TopicRead]:
+    """List all topics with their attached source count (no unread counters)."""
     return [
-        TopicRead(
-            id=topic.id,  # type: ignore[arg-type]
-            name=topic.name,
-            slug=topic.slug,
-            is_public=topic.is_public,
-            source_count=int(count),
-            created_at=topic.created_at,
-        )
-        for topic, count in rows
+        to_topic_read(topic, source_count=count)
+        for topic, count in list_topics_with_counts(session)
     ]
 
 
 @router.post("", response_model=TopicRead, status_code=status.HTTP_201_CREATED)
 def create_topic(payload: TopicCreate, session: SessionDep) -> TopicRead:
-    """Create a new topic with an automatically generated unique slug."""
+    """Create a topic (standalone or inside a theme) with a unique slug.
+
+    Subtopics default to a concise 3-card cap, standalone topics to 5 cards.
+    """
+    if payload.theme_id is not None:
+        get_theme_or_404(session, payload.theme_id)
+    if payload.max_cards is not None:
+        max_cards = payload.max_cards
+    elif payload.theme_id is not None:
+        max_cards = DEFAULT_SUBTOPIC_MAX_CARDS
+    else:
+        max_cards = DEFAULT_TOPIC_MAX_CARDS
+
     topic = Topic(
         name=payload.name,
         slug=generate_unique_slug(session, payload.name),
         is_public=payload.is_public,
+        theme_id=payload.theme_id,
+        position=next_topic_position(session, payload.theme_id),
+        max_cards=max_cards,
     )
     session.add(topic)
     session.commit()
     session.refresh(topic)
-    return TopicRead(
-        id=topic.id,  # type: ignore[arg-type]
-        name=topic.name,
-        slug=topic.slug,
-        is_public=topic.is_public,
-        source_count=0,
-        created_at=topic.created_at,
+    return to_topic_read(topic, source_count=0)
+
+
+@router.put("/reorder", response_model=list[TopicRead])
+def reorder_topics(payload: TopicsReorderPayload, session: SessionDep) -> list[TopicRead]:
+    """Persist a new order for every topic of one group (a theme, or standalone topics).
+
+    ``topic_ids`` must be an exact permutation of the group's current topic ids.
+    """
+    if payload.theme_id is not None:
+        get_theme_or_404(session, payload.theme_id)
+    group = list(
+        session.exec(
+            select(Topic).where(topic_group_filter(payload.theme_id)).order_by(*topic_ordering())
+        ).all()
     )
+    by_id = {topic.id: topic for topic in group}
+    if len(payload.topic_ids) != len(set(payload.topic_ids)) or set(payload.topic_ids) != set(
+        by_id
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="topic_ids must list every topic of the group exactly once",
+        )
+
+    for index, topic_id in enumerate(payload.topic_ids):
+        topic = by_id[topic_id]
+        topic.position = index
+        session.add(topic)
+    session.commit()
+
+    return [
+        to_topic_read(by_id[topic_id], source_count=count_topic_sources(session, topic_id))
+        for topic_id in payload.topic_ids
+    ]
 
 
 @router.get("/{topic_id}", response_model=TopicDetailRead)
 def get_topic(topic_id: int, session: SessionDep) -> TopicDetailRead:
     """Fetch a single topic with its attached sources."""
     topic = _get_topic_or_404(session, topic_id)
-    sources = _get_topic_sources(session, topic_id)
-    return TopicDetailRead(
-        id=topic.id,  # type: ignore[arg-type]
-        name=topic.name,
-        slug=topic.slug,
-        is_public=topic.is_public,
-        source_count=len(sources),
-        created_at=topic.created_at,
-        sources=sources,
-    )
+    return to_topic_detail_read(topic, sources=_get_topic_sources(session, topic_id))
 
 
 @router.patch("/{topic_id}", response_model=TopicRead)
@@ -138,29 +253,26 @@ def update_topic(
     payload: TopicUpdate,
     session: SessionDep,
 ) -> TopicRead:
-    """Rename a topic or toggle its public read-only sharing flag."""
+    """Rename a topic, toggle sharing, change its card cap, or move it between themes."""
     topic = _get_topic_or_404(session, topic_id)
     if payload.name is not None:
         topic.name = payload.name
         topic.slug = generate_unique_slug(session, payload.name, exclude_topic_id=topic_id)
     if payload.is_public is not None:
         topic.is_public = payload.is_public
+    if payload.max_cards is not None:
+        topic.max_cards = payload.max_cards
+    if "theme_id" in payload.model_fields_set and payload.theme_id != topic.theme_id:
+        if payload.theme_id is not None:
+            get_theme_or_404(session, payload.theme_id)
+        new_position = next_topic_position(session, payload.theme_id)
+        topic.theme_id = payload.theme_id
+        topic.position = new_position
 
     session.add(topic)
     session.commit()
     session.refresh(topic)
-
-    source_count = session.exec(
-        select(func.count(TopicSource.source_id)).where(TopicSource.topic_id == topic_id)
-    ).one()
-    return TopicRead(
-        id=topic.id,  # type: ignore[arg-type]
-        name=topic.name,
-        slug=topic.slug,
-        is_public=topic.is_public,
-        source_count=int(source_count),
-        created_at=topic.created_at,
-    )
+    return to_topic_read(topic, source_count=count_topic_sources(session, topic_id))
 
 
 @router.delete("/{topic_id}", status_code=status.HTTP_204_NO_CONTENT)

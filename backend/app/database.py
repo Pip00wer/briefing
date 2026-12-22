@@ -73,6 +73,21 @@ def _ensure_sqlite_columns(
                 )
 
 
+def _ensure_sqlite_index(
+    target_engine: Engine,
+    index_name: str,
+    table_name: str,
+    column_name: str,
+) -> None:
+    """Idempotently create a single-column index on pre-existing SQLite databases."""
+    if target_engine.dialect.name != "sqlite":
+        return
+    with target_engine.begin() as connection:
+        connection.execute(
+            text(f"CREATE INDEX IF NOT EXISTS {index_name} ON {table_name} ({column_name});")
+        )
+
+
 def init_db(target_engine: Engine | None = None) -> None:
     """Create all database tables if they do not exist yet."""
     # Ensure ORM models are registered on SQLModel.metadata before create_all.
@@ -86,6 +101,16 @@ def init_db(target_engine: Engine | None = None) -> None:
         "sources",
         {"last_error": "TEXT", "last_error_at": "DATETIME"},
     )
+    _ensure_sqlite_columns(
+        resolved_engine,
+        "topics",
+        {
+            "theme_id": "INTEGER REFERENCES themes(id) ON DELETE SET NULL",
+            "position": "INTEGER NOT NULL DEFAULT 0",
+            "max_cards": "INTEGER NOT NULL DEFAULT 5",
+        },
+    )
+    _ensure_sqlite_index(resolved_engine, "ix_topics_theme_id", "topics", "theme_id")
 
 
 def get_engine() -> Engine:
