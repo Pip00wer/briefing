@@ -1,0 +1,25 @@
+// Exemple minimal d'ACL Tailscale (moindre privilège) pour Briefing Personnel.
+// À adapter puis copier dans : https://login.tailscale.com/admin/acls/file
+//
+// Objectifs :
+// 1. Isoler le conteneur via le tag `tag:briefing`.
+// 2. Autoriser uniquement le propriétaire du tailnet à joindre le port HTTPS 443.
+// 3. N'accorder AUCUN accès sortant depuis `tag:briefing` vers les autres appareils du tailnet.
+//
+// Remarque : si vous utilisez ce tag, ajoutez `TS_EXTRA_ARGS=--advertise-tags=tag:briefing`
+// dans `.env` APRÈS avoir enregistré `tagOwners` dans votre console Tailscale.
+{
+	"tagOwners": {
+		"tag:briefing": ["autogroup:owner"]
+	},
+
+	"grants": [
+		// Seul le propriétaire peut accéder à l'interface HTTPS de Briefing.
+		{
+			"src": ["autogroup:owner"],
+			"dst": ["tag:briefing"],
+			"ip": ["tcp:443"]
+		}
+		// Conservez ici vos autres règles existantes (ne pas laisser d'accès depuis `tag:briefing`).
+	]
+}
