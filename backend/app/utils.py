@@ -89,11 +89,11 @@ _GITHUB_REPO_RE = re.compile(
 )
 
 
-def slugify(value: str) -> str:
+def slugify(value: str, fallback: str = "topic") -> str:
     """Convert arbitrary text into a lowercase ASCII URL slug."""
     normalized = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
     cleaned = re.sub(r"[^a-z0-9]+", "-", normalized.lower()).strip("-")
-    return cleaned or "topic"
+    return cleaned or fallback
 
 
 def build_google_news_rss_url(query: str, lang: str = "fr") -> str:

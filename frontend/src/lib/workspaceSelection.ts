@@ -1,4 +1,11 @@
-import type { BriefingRead, ThemeDetailRead, ThemeRead, TopicRead } from '../types/api'
+import type {
+  BriefingCard,
+  BriefingRead,
+  SseCardEvent,
+  ThemeDetailRead,
+  ThemeRead,
+  TopicRead,
+} from '../types/api'
 
 export type WorkspaceSelection =
   | { kind: 'theme'; id: number }
@@ -68,19 +75,26 @@ export function resolveWorkspaceSelection(
     saved?: WorkspaceSelection | null
   } = {},
 ): WorkspaceSelection | null {
-  const candidates = [options.preferred, options.current, options.saved]
-  for (const candidate of candidates) {
-    if (candidate && selectionExists(candidate, themes, topics)) {
-      return candidate
+  const pick = (): WorkspaceSelection | null => {
+    const candidates = [options.preferred, options.current, options.saved]
+    for (const candidate of candidates) {
+      if (candidate && selectionExists(candidate, themes, topics)) {
+        return candidate
+      }
     }
+    if (themes.length > 0) {
+      return { kind: 'theme', id: themes[0].id }
+    }
+    if (topics.length > 0) {
+      return { kind: 'topic', id: topics[0].id }
+    }
+    return null
   }
-  if (themes.length > 0) {
-    return { kind: 'theme', id: themes[0].id }
+  const resolved = pick()
+  if (options.current && isSameSelection(options.current, resolved)) {
+    return options.current
   }
-  if (topics.length > 0) {
-    return { kind: 'topic', id: topics[0].id }
-  }
-  return null
+  return resolved
 }
 
 export function moveItemByDirection<T>(
@@ -146,6 +160,30 @@ export function patchThemeDetailBriefing(
     sections,
     total_reading_time_min: totalReadingTime,
   }
+}
+
+export function applyLiveBriefingsToThemeDetail(
+  detail: ThemeDetailRead,
+  liveBriefings: ReadonlyMap<number, BriefingRead>,
+): ThemeDetailRead {
+  if (liveBriefings.size === 0) return detail
+  let next = detail
+  for (const section of detail.sections) {
+    const live = liveBriefings.get(section.topic.id)
+    if (live && live.id > (section.briefing?.id ?? 0)) {
+      next = patchThemeDetailBriefing(next, section.topic.id, live)
+    }
+  }
+  return next
+}
+
+export function upsertStreamingCard(
+  prev: readonly BriefingCard[],
+  payload: SseCardEvent,
+): BriefingCard[] {
+  const next = [...prev]
+  next[payload.index] = payload.card
+  return next.filter(Boolean)
 }
 
 export function saveSelection(selection: WorkspaceSelection | null): void {

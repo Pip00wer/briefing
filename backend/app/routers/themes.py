@@ -4,26 +4,30 @@ A theme never triggers its own LLM call: its edition is composed of the latest c
 briefing of each subtopic, in the user-defined order.
 """
 
+from collections.abc import Sequence
 from typing import Annotated
 
 from fastapi import APIRouter, Body, HTTPException, Query, Response, status
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app.database import SessionDep
 from app.models import Theme, Topic, TopicSource
 from app.routers.briefings import (
     generate_unique_copy_name,
-    get_latest_briefing,
-    get_public_topic_sources,
+    get_latest_briefings_map,
+    get_public_topics_sources_map,
     serialize_briefing,
     to_public_source_read,
 )
 from app.routers.topics import (
+    MAX_SLUG_COMMIT_RETRIES,
     generate_unique_model_slug,
     generate_unique_slug,
     get_theme_or_404,
-    get_topic_sources,
+    get_topics_sources_map,
+    is_topic_refresh_locked,
     list_topics_with_counts,
     next_topic_position,
     to_topic_detail_read,
@@ -31,6 +35,7 @@ from app.routers.topics import (
     topic_ordering,
 )
 from app.schemas import (
+    BriefingRead,
     PublicThemeBriefingRead,
     PublicThemeSectionRead,
     ThemeCloneRequest,
@@ -90,16 +95,29 @@ def _to_theme_read(theme: Theme, topics: list[TopicRead]) -> ThemeRead:
 
 
 def _build_theme_read(session: Session, theme: Theme) -> ThemeRead:
-    counts_by_topic = {
-        topic.id: count
-        for topic, count in list_topics_with_counts(session)
-        if topic.theme_id == theme.id
-    }
     topics = [
-        to_topic_read(topic, source_count=counts_by_topic.get(topic.id, 0))
-        for topic in _theme_topics(session, theme.id)  # type: ignore[arg-type]
+        to_topic_read(topic, source_count=count)
+        for topic, count in list_topics_with_counts(session, theme_id=theme.id)
     ]
     return _to_theme_read(theme, topics)
+
+
+def _compose_briefings_for_topics(
+    session: Session,
+    topics: Sequence[Topic],
+) -> tuple[dict[int, BriefingRead | None], int]:
+    """Batch-load and serialize the latest briefing per topic and sum reading_time_min."""
+    topic_ids = [topic.id for topic in topics if topic.id is not None]
+    latest_by_topic = get_latest_briefings_map(session, topic_ids)
+    briefings_by_topic: dict[int, BriefingRead | None] = {}
+    total_reading_time = 0
+    for tid in topic_ids:
+        row = latest_by_topic.get(tid)
+        briefing = serialize_briefing(row) if row is not None else None
+        if briefing is not None:
+            total_reading_time += briefing.reading_time_min
+        briefings_by_topic[tid] = briefing
+    return briefings_by_topic, total_reading_time
 
 
 def _get_public_theme_or_404(session: Session, slug: str) -> Theme:
@@ -146,16 +164,23 @@ def list_themes(session: SessionDep) -> list[ThemeRead]:
 @router.post("/themes", response_model=ThemeRead, status_code=status.HTTP_201_CREATED)
 def create_theme(payload: ThemeCreate, session: SessionDep) -> ThemeRead:
     """Create an empty theme appended at the end of the navigation."""
-    theme = Theme(
-        name=payload.name,
-        slug=_generate_unique_theme_slug(session, payload.name),
-        is_public=payload.is_public,
-        position=_next_theme_position(session),
-    )
-    session.add(theme)
-    session.commit()
-    session.refresh(theme)
-    return _to_theme_read(theme, [])
+    for attempt in range(MAX_SLUG_COMMIT_RETRIES):
+        theme = Theme(
+            name=payload.name,
+            slug=_generate_unique_theme_slug(session, payload.name),
+            is_public=payload.is_public,
+            position=_next_theme_position(session),
+        )
+        session.add(theme)
+        try:
+            session.commit()
+            session.refresh(theme)
+            return _to_theme_read(theme, [])
+        except IntegrityError:
+            session.rollback()
+            if attempt + 1 >= MAX_SLUG_COMMIT_RETRIES:
+                raise
+    raise RuntimeError("Unreachable")
 
 
 @router.put("/themes/reorder", response_model=list[ThemeRead])
@@ -182,22 +207,20 @@ def reorder_themes(payload: ThemesReorderPayload, session: SessionDep) -> list[T
 def get_theme(theme_id: int, session: SessionDep) -> ThemeDetailRead:
     """Composed SWR read: each subtopic with its sources and latest cached briefing."""
     theme = get_theme_or_404(session, theme_id)
-    sections: list[ThemeSectionRead] = []
-    total_reading_time = 0
-    for topic in _theme_topics(session, theme_id):
-        latest = get_latest_briefing(session, topic.id)  # type: ignore[arg-type]
-        briefing = serialize_briefing(latest) if latest is not None else None
-        if briefing is not None:
-            total_reading_time += briefing.reading_time_min
-        sections.append(
-            ThemeSectionRead(
-                topic=to_topic_detail_read(
-                    topic,
-                    sources=get_topic_sources(session, topic.id),  # type: ignore[arg-type]
-                ),
-                briefing=briefing,
-            )
+    topics = _theme_topics(session, theme_id)
+    topic_ids = [topic.id for topic in topics if topic.id is not None]
+    sources_by_topic = get_topics_sources_map(session, topic_ids)
+    briefings_by_topic, total_reading_time = _compose_briefings_for_topics(session, topics)
+    sections = [
+        ThemeSectionRead(
+            topic=to_topic_detail_read(
+                topic,
+                sources=sources_by_topic.get(topic.id, []),  # type: ignore[arg-type]
+            ),
+            briefing=briefings_by_topic.get(topic.id),  # type: ignore[arg-type]
         )
+        for topic in topics
+    ]
     return ThemeDetailRead(
         id=theme.id,  # type: ignore[arg-type]
         name=theme.name,
@@ -246,6 +269,11 @@ def delete_theme(
     theme = get_theme_or_404(session, theme_id)
     subtopics = _theme_topics(session, theme_id)
     if delete_subtopics:
+        if any(is_topic_refresh_locked(topic.id) for topic in subtopics if topic.id is not None):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Une actualisation est déjà en cours pour un sous-thème de ce thème.",
+            )
         for topic in subtopics:
             session.delete(topic)
     else:
@@ -268,25 +296,23 @@ def delete_theme(
 def get_public_theme_briefing(slug: str, session: SessionDep) -> PublicThemeBriefingRead:
     """Read-only shared theme: public subtopics only, with their non-private sources."""
     theme = _get_public_theme_or_404(session, slug)
-    sections: list[PublicThemeSectionRead] = []
-    total_reading_time = 0
-    for topic in _public_theme_topics(session, theme.id):  # type: ignore[arg-type]
-        latest = get_latest_briefing(session, topic.id)  # type: ignore[arg-type]
-        briefing = serialize_briefing(latest) if latest is not None else None
-        if briefing is not None:
-            total_reading_time += briefing.reading_time_min
-        sections.append(
-            PublicThemeSectionRead(
-                name=topic.name,
-                slug=topic.slug,
-                max_cards=topic.max_cards,
-                sources=[
-                    to_public_source_read(src)
-                    for src in get_public_topic_sources(session, topic.id)  # type: ignore[arg-type]
-                ],
-                briefing=briefing,
-            )
+    topics = _public_theme_topics(session, theme.id)  # type: ignore[arg-type]
+    topic_ids = [topic.id for topic in topics if topic.id is not None]
+    public_sources_by_topic = get_public_topics_sources_map(session, topic_ids)
+    briefings_by_topic, total_reading_time = _compose_briefings_for_topics(session, topics)
+    sections = [
+        PublicThemeSectionRead(
+            name=topic.name,
+            slug=topic.slug,
+            max_cards=topic.max_cards,
+            sources=[
+                to_public_source_read(src)
+                for src in public_sources_by_topic.get(topic.id, [])  # type: ignore[arg-type]
+            ],
+            briefing=briefings_by_topic.get(topic.id),  # type: ignore[arg-type]
         )
+        for topic in topics
+    ]
     return PublicThemeBriefingRead(
         name=theme.name,
         slug=theme.slug,
@@ -312,40 +338,48 @@ def clone_public_theme(
     """
     source_theme = _get_public_theme_or_404(session, slug)
     public_topics = _public_theme_topics(session, source_theme.id)  # type: ignore[arg-type]
+    public_topic_ids = [topic.id for topic in public_topics if topic.id is not None]
+    public_sources_by_topic = get_public_topics_sources_map(session, public_topic_ids)
 
     desired_name = (
         payload.name if payload is not None and payload.name is not None else source_theme.name
     )
-    cloned_name = generate_unique_copy_name(session, Theme, desired_name, fallback="Thème")
-    cloned_theme = Theme(
-        name=cloned_name,
-        slug=_generate_unique_theme_slug(session, cloned_name),
-        is_public=False,
-        position=_next_theme_position(session),
-    )
-    session.add(cloned_theme)
-    session.flush()
 
-    for index, topic in enumerate(public_topics):
-        cloned_topic = Topic(
-            name=topic.name,
-            slug=generate_unique_slug(session, topic.name),
+    for attempt in range(MAX_SLUG_COMMIT_RETRIES):
+        cloned_name = generate_unique_copy_name(session, Theme, desired_name, fallback="Thème")
+        cloned_theme = Theme(
+            name=cloned_name,
+            slug=_generate_unique_theme_slug(session, cloned_name),
             is_public=False,
-            theme_id=cloned_theme.id,
-            position=index,
-            max_cards=topic.max_cards,
+            position=_next_theme_position(session),
         )
-        session.add(cloned_topic)
-        session.flush()
-        for src in get_public_topic_sources(session, topic.id):  # type: ignore[arg-type]
-            session.add(
-                TopicSource(
-                    topic_id=cloned_topic.id,  # type: ignore[arg-type]
-                    source_id=src.id,  # type: ignore[arg-type]
-                    is_private=False,
+        session.add(cloned_theme)
+        try:
+            session.flush()
+            for index, topic in enumerate(public_topics):
+                cloned_topic = Topic(
+                    name=topic.name,
+                    slug=generate_unique_slug(session, topic.name),
+                    is_public=False,
+                    theme_id=cloned_theme.id,
+                    position=index,
+                    max_cards=topic.max_cards,
                 )
-            )
-
-    session.commit()
-    session.refresh(cloned_theme)
-    return _build_theme_read(session, cloned_theme)
+                session.add(cloned_topic)
+                session.flush()
+                for src in public_sources_by_topic.get(topic.id, []):  # type: ignore[arg-type]
+                    session.add(
+                        TopicSource(
+                            topic_id=cloned_topic.id,  # type: ignore[arg-type]
+                            source_id=src.id,  # type: ignore[arg-type]
+                            is_private=False,
+                        )
+                    )
+            session.commit()
+            session.refresh(cloned_theme)
+            return _build_theme_read(session, cloned_theme)
+        except IntegrityError:
+            session.rollback()
+            if attempt + 1 >= MAX_SLUG_COMMIT_RETRIES:
+                raise
+    raise RuntimeError("Unreachable")

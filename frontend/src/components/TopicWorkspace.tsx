@@ -22,13 +22,16 @@ import {
 import { streamBriefingRefresh } from '../lib/sse'
 import {
   ACTIVE_TOPIC_STORAGE_KEY,
+  applyLiveBriefingsToThemeDetail,
   getAllOrderedTopics,
   getStandaloneTopics,
+  isSameSelection,
   loadSavedSelection,
   moveItemByDirection,
   patchThemeDetailBriefing,
   resolveWorkspaceSelection,
   saveSelection,
+  upsertStreamingCard,
   type WorkspaceSelection,
 } from '../lib/workspaceSelection'
 import type {
@@ -102,6 +105,7 @@ export function TopicWorkspace({
   const [loadingWorkspace, setLoadingWorkspace] = useState(true)
   const [loadingBriefing, setLoadingBriefing] = useState(false)
   const [loadingThemeDetail, setLoadingThemeDetail] = useState(false)
+  const [themeLoadErrorId, setThemeLoadErrorId] = useState<number | null>(null)
   const [globalError, setGlobalError] = useState<string | null>(null)
   const [isReordering, setIsReordering] = useState(false)
 
@@ -135,6 +139,7 @@ export function TopicWorkspace({
   // SSE streaming & batch refresh state
   const [streamingTopicId, setStreamingTopicId] = useState<number | null>(null)
   const [isBatchRefreshing, setIsBatchRefreshing] = useState(false)
+  const [batchThemeId, setBatchThemeId] = useState<number | null>(null)
   const [batchLabel, setBatchLabel] = useState('Tout actualiser')
   const [batchProgress, setBatchProgress] = useState<BatchRefreshProgress | null>(null)
   const [statusEvent, setStatusEvent] = useState<SseStatusEvent | null>(null)
@@ -145,6 +150,7 @@ export function TopicWorkspace({
   const [sectionFeedback, setSectionFeedback] = useState<SectionRefreshFeedback | null>(null)
 
   const streamAbortRef = useRef<AbortController | null>(null)
+  const abortedSilentlyRef = useRef<AbortController | null>(null)
   const initialSelectionRef = useRef<WorkspaceSelection | null>(
     initialThemeId !== null
       ? { kind: 'theme', id: initialThemeId }
@@ -155,11 +161,17 @@ export function TopicWorkspace({
   const pendingNoticeRef = useRef<string | null>(initialNotice)
   const batchAbortRef = useRef<AbortController | null>(null)
   const isBatchRefreshingRef = useRef(false)
+  const isReorderingRef = useRef(false)
+  const liveBriefingsRef = useRef<Map<number, BriefingRead>>(new Map())
   const selectionRef = useRef<WorkspaceSelection | null>(selection)
   const topicLoadSeqRef = useRef(0)
   const themeLoadSeqRef = useRef(0)
 
   selectionRef.current = selection
+
+  const selectWorkspaceItem = useCallback((next: WorkspaceSelection | null) => {
+    setSelection((prev) => (isSameSelection(prev, next) ? prev : next))
+  }, [])
 
   const selectedTopicId = selection?.kind === 'topic' ? selection.id : null
   const selectedThemeId = selection?.kind === 'theme' ? selection.id : null
@@ -168,10 +180,12 @@ export function TopicWorkspace({
   const standaloneTopics = getStandaloneTopics(topics)
   const allOrderedTopics = getAllOrderedTopics(themes, topics)
 
-  const cancelActiveStream = useCallback(() => {
+  const cancelActiveStream = useCallback((silent = false) => {
     if (streamAbortRef.current) {
-      streamAbortRef.current.abort()
+      const controller = streamAbortRef.current
+      abortedSilentlyRef.current = silent ? controller : null
       streamAbortRef.current = null
+      controller.abort()
     }
     setStreamingTopicId(null)
   }, [])
@@ -181,17 +195,24 @@ export function TopicWorkspace({
   }, [])
 
   const refreshWorkspaceLists = useCallback(
-    async (preferred?: WorkspaceSelection | null) => {
+    async (
+      preferred?: WorkspaceSelection | null,
+      shouldCommit: () => boolean = () => true,
+    ) => {
       const [themeItems, topicItems] = await Promise.all([listThemes(), listTopics()])
+      if (!shouldCommit()) {
+        return { themes: themeItems, topics: topicItems }
+      }
       setThemes(themeItems)
       setTopics(topicItems)
-      setSelection((current) =>
-        resolveWorkspaceSelection(themeItems, topicItems, {
+      setSelection((current) => {
+        const next = resolveWorkspaceSelection(themeItems, topicItems, {
           preferred,
           current,
           saved: loadSavedSelection(),
-        }),
-      )
+        })
+        return isSameSelection(current, next) ? current : next
+      })
       return { themes: themeItems, topics: topicItems }
     },
     [],
@@ -200,7 +221,7 @@ export function TopicWorkspace({
   useEffect(() => {
     let active = true
     setLoadingWorkspace(true)
-    refreshWorkspaceLists(initialSelectionRef.current)
+    refreshWorkspaceLists(initialSelectionRef.current, () => active)
       .catch((err) => {
         if (!active) return
         setGlobalError(err instanceof Error ? err.message : 'Impossible de charger vos rubriques.')
@@ -240,14 +261,19 @@ export function TopicWorkspace({
     const seq = ++themeLoadSeqRef.current
     if (!options?.silent) {
       setLoadingThemeDetail(true)
+      setThemeLoadErrorId(null)
     }
     setGlobalError(null)
     try {
       const detail = await getTheme(themeId)
       if (themeLoadSeqRef.current !== seq) return
-      setThemeDetail(detail)
+      setThemeLoadErrorId(null)
+      setThemeDetail(applyLiveBriefingsToThemeDetail(detail, liveBriefingsRef.current))
     } catch (err) {
       if (themeLoadSeqRef.current !== seq) return
+      if (!options?.silent) {
+        setThemeLoadErrorId(themeId)
+      }
       setGlobalError(err instanceof Error ? err.message : 'Erreur lors du chargement du thème.')
     } finally {
       if (themeLoadSeqRef.current === seq) {
@@ -258,17 +284,19 @@ export function TopicWorkspace({
 
   useEffect(() => {
     if (!isBatchRefreshingRef.current) {
-      cancelActiveStream()
+      cancelActiveStream(true)
       setStatusEvent(null)
       setSourceEvents([])
       setStreamingCards([])
       setSectionFeedback(null)
 
-      const matchesInitial =
-        initialSelectionRef.current !== null &&
-        selection !== null &&
-        initialSelectionRef.current.kind === selection.kind &&
-        initialSelectionRef.current.id === selection.id
+      const activeSelection: WorkspaceSelection | null =
+        selectedTopicId !== null
+          ? { kind: 'topic', id: selectedTopicId }
+          : selectedThemeId !== null
+            ? { kind: 'theme', id: selectedThemeId }
+            : null
+      const matchesInitial = isSameSelection(initialSelectionRef.current, activeSelection)
 
       if (pendingNoticeRef.current !== null && matchesInitial) {
         setNoticeMessage(pendingNoticeRef.current)
@@ -286,6 +314,7 @@ export function TopicWorkspace({
 
     if (selectedTopicId !== null) {
       setThemeDetail(null)
+      setThemeLoadErrorId(null)
       setLoadingThemeDetail(false)
       loadTopicData(selectedTopicId)
       return
@@ -299,9 +328,9 @@ export function TopicWorkspace({
       loadThemeData(selectedThemeId)
     } else {
       setThemeDetail(null)
+      setThemeLoadErrorId(null)
     }
   }, [
-    selection,
     selectedTopicId,
     selectedThemeId,
     loadTopicData,
@@ -339,7 +368,7 @@ export function TopicWorkspace({
       setShowSources(true)
       setShowHistory(false)
     }
-    setSelection({ kind: 'topic', id: topicId })
+    selectWorkspaceItem({ kind: 'topic', id: topicId })
   }
 
   const handleCreateTheme = async (e: React.FormEvent) => {
@@ -389,10 +418,12 @@ export function TopicWorkspace({
   }
 
   const handleMoveTheme = async (themeId: number, direction: 'up' | 'down') => {
+    if (isReorderingRef.current) return
     const idx = themes.findIndex((t) => t.id === themeId)
     const reordered = moveItemByDirection(themes, idx, direction)
     if (!reordered) return
 
+    isReorderingRef.current = true
     setIsReordering(true)
     setGlobalError(null)
     try {
@@ -401,6 +432,7 @@ export function TopicWorkspace({
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : 'Impossible de réordonner les thèmes.')
     } finally {
+      isReorderingRef.current = false
       setIsReordering(false)
     }
   }
@@ -410,6 +442,7 @@ export function TopicWorkspace({
     topicId: number,
     direction: 'up' | 'down',
   ) => {
+    if (isReorderingRef.current) return
     const group =
       themeId === null
         ? standaloneTopics
@@ -418,6 +451,7 @@ export function TopicWorkspace({
     const reordered = moveItemByDirection(group, idx, direction)
     if (!reordered) return
 
+    isReorderingRef.current = true
     setIsReordering(true)
     setGlobalError(null)
     try {
@@ -429,6 +463,7 @@ export function TopicWorkspace({
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : 'Impossible de réordonner les sujets.')
     } finally {
+      isReorderingRef.current = false
       setIsReordering(false)
     }
   }
@@ -476,12 +511,16 @@ export function TopicWorkspace({
   }
 
   const handleDeleteTheme = async (deleteSubtopics: boolean) => {
-    if (!selectedTheme || isBatchRefreshingRef.current) return
+    if (!selectedTheme || streamingTopicId !== null || isBatchRefreshingRef.current) return
+    const deletingThemeId = selectedTheme.id
     setUpdatingThemeMeta(true)
     setGlobalError(null)
     try {
-      cancelActiveStream()
-      await deleteTheme(selectedTheme.id, deleteSubtopics)
+      await deleteTheme(deletingThemeId, deleteSubtopics)
+      if (newTopicThemeId === deletingThemeId) {
+        setNewTopicThemeId(null)
+        setNewTopicMaxCards(5)
+      }
       await refreshWorkspaceLists(null)
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : 'Impossible de supprimer ce thème.')
@@ -556,12 +595,11 @@ export function TopicWorkspace({
   }
 
   const handleDeleteTopic = async () => {
-    if (!topicDetail || isBatchRefreshingRef.current) return
+    if (!topicDetail || streamingTopicId !== null || isBatchRefreshingRef.current) return
     setGlobalError(null)
     try {
       const deletingId = topicDetail.id
       const parentThemeId = topicDetail.theme_id
-      cancelActiveStream()
       await deleteTopic(deletingId)
       setConfirmingDeleteTopic(false)
       await refreshWorkspaceLists(
@@ -598,8 +636,13 @@ export function TopicWorkspace({
       return
     }
 
+    const startedThemeId =
+      mode === 'section' && selectionRef.current?.kind === 'theme'
+        ? selectionRef.current.id
+        : null
     const controller = new AbortController()
     streamAbortRef.current = controller
+    abortedSilentlyRef.current = null
 
     setStreamingTopicId(targetTopicId)
     if (mode === 'focus') {
@@ -634,18 +677,20 @@ export function TopicWorkspace({
             setSourceEvents((prev) => [...prev, payload])
           },
           onCard: (payload) => {
-            setStreamingCards((prev) => {
-              const next = [...prev]
-              next[payload.index] = payload.card
-              return next.filter(Boolean)
-            })
+            setStreamingCards((prev) => upsertStreamingCard(prev, payload))
           },
           onDone: (payload) => {
             if (payload.briefing) {
+              const freshBriefing = payload.briefing
+              liveBriefingsRef.current.set(targetTopicId, freshBriefing)
               if (mode === 'focus') {
-                setLatestBriefing(payload.briefing)
+                if (
+                  selectionRef.current?.kind === 'topic' &&
+                  selectionRef.current.id === targetTopicId
+                ) {
+                  setLatestBriefing(freshBriefing)
+                }
               } else {
-                const freshBriefing = payload.briefing
                 setThemeDetail((prev) =>
                   prev ? patchThemeDetailBriefing(prev, targetTopicId, freshBriefing) : prev,
                 )
@@ -655,7 +700,11 @@ export function TopicWorkspace({
               doneNotice = lastStatusMsg || 'Édition en cache conservée.'
             } else {
               doneNotice = 'Nouvelle édition publiée.'
-              if (mode === 'focus') {
+              if (
+                mode === 'focus' &&
+                selectionRef.current?.kind === 'topic' &&
+                selectionRef.current.id === targetTopicId
+              ) {
                 setHistoryRefreshKey((prev) => prev + 1)
               }
             }
@@ -667,37 +716,61 @@ export function TopicWorkspace({
         controller.signal,
       )
 
+      if (controller.signal.aborted) {
+        return
+      }
+
       if (mode === 'focus') {
-        if (capturedError) {
-          setErrorEvent(capturedError)
-        } else if (doneNotice) {
-          setNoticeMessage(doneNotice)
+        if (
+          selectionRef.current?.kind === 'topic' &&
+          selectionRef.current.id === targetTopicId
+        ) {
+          if (capturedError) {
+            setErrorEvent(capturedError)
+          } else if (doneNotice) {
+            setNoticeMessage(doneNotice)
+          }
         }
         const updatedDetail = await getTopic(targetTopicId)
         if (
+          !controller.signal.aborted &&
           selectionRef.current?.kind === 'topic' &&
           selectionRef.current.id === targetTopicId
         ) {
           setTopicDetail(updatedDetail)
         }
-      } else {
+      } else if (
+        startedThemeId !== null &&
+        selectionRef.current?.kind === 'theme' &&
+        selectionRef.current.id === startedThemeId
+      ) {
         setSectionFeedback({
           topicId: targetTopicId,
           noticeMessage: capturedError ? null : doneNotice,
           errorEvent: capturedError,
           sourceEvents: collectedSourceEvents,
         })
-        if (selectionRef.current?.kind === 'theme') {
-          loadThemeData(selectionRef.current.id, { silent: true }).catch(() => {
-            // Non-fatal; briefing already patched in state
-          })
-        }
+        loadThemeData(startedThemeId, { silent: true }).catch(() => {
+          // Non-fatal; briefing already patched in state
+        })
       }
     } catch (err) {
       if (controller.signal.aborted) {
-        if (mode === 'focus') {
+        if (abortedSilentlyRef.current === controller) {
+          return
+        }
+        if (
+          mode === 'focus' &&
+          selectionRef.current?.kind === 'topic' &&
+          selectionRef.current.id === targetTopicId
+        ) {
           setNoticeMessage('Actualisation interrompue.')
-        } else {
+        } else if (
+          mode === 'section' &&
+          startedThemeId !== null &&
+          selectionRef.current?.kind === 'theme' &&
+          selectionRef.current.id === startedThemeId
+        ) {
           setSectionFeedback({
             topicId: targetTopicId,
             noticeMessage: 'Actualisation interrompue.',
@@ -710,9 +783,18 @@ export function TopicWorkspace({
           code: 'network_error',
           message: err instanceof Error ? err.message : 'Erreur réseau durant le streaming SSE.',
         }
-        if (mode === 'focus') {
+        if (
+          mode === 'focus' &&
+          selectionRef.current?.kind === 'topic' &&
+          selectionRef.current.id === targetTopicId
+        ) {
           setErrorEvent(netErr)
-        } else {
+        } else if (
+          mode === 'section' &&
+          startedThemeId !== null &&
+          selectionRef.current?.kind === 'theme' &&
+          selectionRef.current.id === startedThemeId
+        ) {
           setSectionFeedback({
             topicId: targetTopicId,
             noticeMessage: null,
@@ -722,10 +804,13 @@ export function TopicWorkspace({
         }
       }
     } finally {
+      if (abortedSilentlyRef.current === controller) {
+        abortedSilentlyRef.current = null
+      }
       if (streamAbortRef.current === controller) {
         streamAbortRef.current = null
+        setStreamingTopicId(null)
       }
-      setStreamingTopicId(null)
     }
   }
 
@@ -748,6 +833,7 @@ export function TopicWorkspace({
     candidateTopics: TopicRead[],
     scope: 'all' | 'theme',
     label: string,
+    scopedThemeId: number | null = null,
   ) => {
     if (loadingWorkspace || streamingTopicId !== null || isBatchRefreshingRef.current) {
       return
@@ -762,6 +848,7 @@ export function TopicWorkspace({
     isBatchRefreshingRef.current = true
 
     setIsBatchRefreshing(true)
+    setBatchThemeId(scopedThemeId)
     setBatchLabel(label)
     setArchivedBriefing(null)
     setStatusEvent(null)
@@ -794,15 +881,12 @@ export function TopicWorkspace({
           setSourceEvents((prev) => [...prev, payload])
         },
         onCard: (_topicId, payload) => {
-          setStreamingCards((prev) => {
-            const next = [...prev]
-            next[payload.index] = payload.card
-            return next.filter(Boolean)
-          })
+          setStreamingCards((prev) => upsertStreamingCard(prev, payload))
         },
         onDone: (topicId, payload) => {
           if (payload.briefing) {
             const freshBriefing = payload.briefing
+            liveBriefingsRef.current.set(topicId, freshBriefing)
             if (selectionRef.current?.kind === 'topic' && selectionRef.current.id === topicId) {
               setLatestBriefing(freshBriefing)
             }
@@ -869,6 +953,7 @@ export function TopicWorkspace({
       }
       isBatchRefreshingRef.current = false
       setIsBatchRefreshing(false)
+      setBatchThemeId(null)
       setBatchProgress(null)
       setStatusEvent(null)
       setSourceEvents([])
@@ -876,11 +961,11 @@ export function TopicWorkspace({
     }
   }
 
-  const handleRefreshAll = () => runBatchRefresh(allOrderedTopics, 'all', 'Tout actualiser')
+  const handleRefreshAll = () => runBatchRefresh(allOrderedTopics, 'all', 'Tout actualiser', null)
 
   const handleRefreshTheme = () => {
     if (!selectedTheme) return
-    void runBatchRefresh(selectedTheme.topics, 'theme', 'Actualiser le thème')
+    void runBatchRefresh(selectedTheme.topics, 'theme', 'Actualiser le thème', selectedTheme.id)
   }
 
   const refreshableTopics = getRefreshableTopics(allOrderedTopics)
@@ -895,12 +980,20 @@ export function TopicWorkspace({
       ? (themes.find((t) => t.id === topicDetail.theme_id) ?? null)
       : null
   const isEmptyWorkspace = themes.length === 0 && topics.length === 0
+  const isThemeLoaded = selectedTheme !== null && themeDetail?.id === selectedTheme.id
+  const hasThemeLoadFailed =
+    selectedTheme !== null && !isThemeLoaded && themeLoadErrorId === selectedTheme.id
+  const isThemeLoading = selectedTheme !== null && (loadingThemeDetail || (!isThemeLoaded && !hasThemeLoadFailed))
   const displayedThemeDetail: ThemeDetailRead | null =
-    selectedTheme !== null
-      ? themeDetail && themeDetail.id === selectedTheme.id
+    selectedTheme !== null && !hasThemeLoadFailed
+      ? isThemeLoaded && themeDetail !== null
         ? themeDetail
         : buildFallbackThemeDetail(selectedTheme)
       : null
+  const isBatchTargetingDisplayedTheme =
+    isBatchRefreshing &&
+    displayedThemeDetail !== null &&
+    (batchThemeId === null || batchThemeId === displayedThemeDetail.id)
 
   return (
     <div className="flex items-start gap-6 lg:gap-8">
@@ -911,7 +1004,7 @@ export function TopicWorkspace({
         collapsed={sidebarCollapsed}
         mobileOpen={mobileSidebarOpen}
         onCloseMobile={() => onCloseMobileSidebar?.()}
-        onSelect={setSelection}
+        onSelect={selectWorkspaceItem}
         onCreateThemeClick={openNewThemeForm}
         onCreateTopicClick={openNewTopicForm}
         onMoveTheme={handleMoveTheme}
@@ -1208,18 +1301,26 @@ export function TopicWorkspace({
         {!loadingWorkspace && displayedThemeDetail && (
           <ThemeView
             theme={displayedThemeDetail}
-            loading={loadingThemeDetail && themeDetail?.id !== displayedThemeDetail.id}
+            loading={isThemeLoading && !isThemeLoaded}
             updatingMeta={updatingThemeMeta}
             isAnyRefreshRunning={isAnyRefreshRunning}
-            isBatchRefreshing={isBatchRefreshing}
+            isBatchRefreshing={isBatchTargetingDisplayedTheme}
             batchLabel={batchLabel}
-            batchProgress={batchProgress}
+            batchProgress={isBatchTargetingDisplayedTheme ? batchProgress : null}
             streamingTopicId={streamingTopicId}
             statusEvent={statusEvent}
             sourceEvents={sourceEvents}
             streamingCards={streamingCards}
-            themeNoticeMessage={noticeMessage}
-            themeErrorEvent={errorEvent}
+            themeNoticeMessage={
+              batchThemeId === null || batchThemeId === displayedThemeDetail.id
+                ? noticeMessage
+                : null
+            }
+            themeErrorEvent={
+              batchThemeId === null || batchThemeId === displayedThemeDetail.id
+                ? errorEvent
+                : null
+            }
             sectionFeedback={sectionFeedback}
             onDismissThemeNotice={() => {
               setNoticeMessage(null)
@@ -1236,8 +1337,9 @@ export function TopicWorkspace({
             onRefreshSection={(topicId) => {
               void handleRefreshSection(topicId)
             }}
-            onCancelSectionStream={cancelActiveStream}
+            onCancelSectionStream={() => cancelActiveStream(false)}
             onOpenPublicThemeSlug={onOpenPublicThemeSlug}
+            onCopyFallback={(url) => setNoticeMessage(`Lien public : ${url}`)}
           />
         )}
 
@@ -1251,7 +1353,7 @@ export function TopicWorkspace({
               >
                 <button
                   type="button"
-                  onClick={() => setSelection({ kind: 'theme', id: parentThemeOfTopic.id })}
+                  onClick={() => selectWorkspaceItem({ kind: 'theme', id: parentThemeOfTopic.id })}
                   className="inline-flex items-center gap-1 underline-offset-4 hover:text-[var(--accent)] hover:underline cursor-pointer"
                 >
                   <FolderIcon className="h-3.5 w-3.5" />
@@ -1341,24 +1443,29 @@ export function TopicWorkspace({
                     <span>{topicDetail.is_public ? 'Public (lecture seule)' : 'Privé'}</span>
                   </button>
 
-                  {topicDetail.is_public && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => onOpenPublicSlug(topicDetail.slug)}
-                        className="underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
-                      >
-                        Aperçu /p/{topicDetail.slug}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleCopyPublicUrl}
-                        className="underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
-                      >
-                        {copiedPublicUrl ? 'Lien copié' : 'Copier le lien'}
-                      </button>
-                    </>
-                  )}
+                  {topicDetail.is_public &&
+                    (parentThemeOfTopic && !parentThemeOfTopic.is_public ? (
+                      <span>
+                        Masqué publiquement tant que le thème « {parentThemeOfTopic.name} » est privé
+                      </span>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onOpenPublicSlug(topicDetail.slug)}
+                          className="underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
+                        >
+                          Aperçu /p/{topicDetail.slug}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleCopyPublicUrl}
+                          className="underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
+                        >
+                          {copiedPublicUrl ? 'Lien copié' : 'Copier le lien'}
+                        </button>
+                      </>
+                    ))}
                 </div>
 
                 {/* Theme attachment + card density controls */}
@@ -1468,7 +1575,7 @@ export function TopicWorkspace({
                 {isStreamingFocusTopic ? (
                   <button
                     type="button"
-                    onClick={cancelActiveStream}
+                    onClick={() => cancelActiveStream(false)}
                     className="inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium cursor-pointer"
                     style={{
                       borderColor: 'var(--accent)',
@@ -1482,9 +1589,9 @@ export function TopicWorkspace({
                   <button
                     type="button"
                     onClick={handleRefreshBriefing}
-                    disabled={loadingBriefing || topicDetail.sources.length === 0 || isBatchRefreshing}
+                    disabled={loadingBriefing || topicDetail.sources.length === 0 || isAnyRefreshRunning}
                     title={
-                      isBatchRefreshing
+                      isAnyRefreshRunning
                         ? 'Actualisation en cours'
                         : topicDetail.sources.length === 0
                           ? 'Ajoutez au moins une source avant d’actualiser'
@@ -1503,7 +1610,7 @@ export function TopicWorkspace({
                     <button
                       type="button"
                       onClick={handleDeleteTopic}
-                      disabled={isBatchRefreshing}
+                      disabled={isAnyRefreshRunning}
                       className="rounded-lg px-2.5 py-2 text-xs font-medium text-white disabled:opacity-45 cursor-pointer"
                       style={{ backgroundColor: 'var(--accent)' }}
                     >
@@ -1522,7 +1629,7 @@ export function TopicWorkspace({
                   <button
                     type="button"
                     onClick={() => setConfirmingDeleteTopic(true)}
-                    disabled={isBatchRefreshing}
+                    disabled={isAnyRefreshRunning}
                     title="Supprimer ce sujet"
                     aria-label="Supprimer ce sujet"
                     className="inline-flex items-center rounded-lg border p-2 transition-colors hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"

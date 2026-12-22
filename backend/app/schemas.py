@@ -248,12 +248,7 @@ class TopicCloneRequest(BaseModel):
     @field_validator("name")
     @classmethod
     def strip_name(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("Topic name cannot be blank")
-        return cleaned
+        return _strip_optional_name(value)
 
 
 class TopicUpdate(BaseModel):

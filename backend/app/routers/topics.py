@@ -1,9 +1,13 @@
 """CRUD router for topics (standalone or subtopics of a theme) and attached shared sources."""
 
+import asyncio
+from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Response, status
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, SQLModel, select
 
 from app.database import EngineDep, SessionDep
@@ -33,6 +37,26 @@ from app.utils import build_google_news_rss_url, normalize_source_url, slugify
 
 router = APIRouter(prefix="/topics", tags=["topics"])
 
+RESERVED_TOPIC_SLUGS: frozenset[str] = frozenset({"theme", "themes"})
+MAX_SLUG_COMMIT_RETRIES = 3
+_ANY_THEME: Any = object()
+topic_refresh_locks: dict[int, asyncio.Lock] = {}
+
+
+def get_topic_refresh_lock(topic_id: int) -> asyncio.Lock:
+    """Return the per-topic asyncio lock guarding concurrent SSE refreshes and deletions."""
+    lock = topic_refresh_locks.get(topic_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        topic_refresh_locks[topic_id] = lock
+    return lock
+
+
+def is_topic_refresh_locked(topic_id: int) -> bool:
+    """Return True when an SSE refresh is currently holding the lock for ``topic_id``."""
+    lock = topic_refresh_locks.get(topic_id)
+    return lock is not None and lock.locked()
+
 
 def generate_unique_model_slug(
     session: Session,
@@ -41,26 +65,34 @@ def generate_unique_model_slug(
     *,
     exclude_id: int | None = None,
     fallback: str = "topic",
+    reserved: AbstractSet[str] = frozenset(),
 ) -> str:
     """Return a unique ASCII slug derived from name within ``model``'s slug column."""
-    base = slugify(name)[:128].strip("-") or fallback
+    base = slugify(name, fallback=fallback)[:128].strip("-") or fallback
     slug_col: Any = model.slug  # type: ignore[attr-defined]
     id_col: Any = model.id  # type: ignore[attr-defined]
     candidate = base
     suffix = 2
     while True:
-        stmt = select(id_col).where(slug_col == candidate)
-        if exclude_id is not None:
-            stmt = stmt.where(id_col != exclude_id)
-        if session.exec(stmt).first() is None:
-            return candidate
+        if candidate not in reserved:
+            stmt = select(id_col).where(slug_col == candidate)
+            if exclude_id is not None:
+                stmt = stmt.where(id_col != exclude_id)
+            if session.exec(stmt).first() is None:
+                return candidate
         candidate = f"{base}-{suffix}"
         suffix += 1
 
 
 def generate_unique_slug(session: Session, name: str, exclude_topic_id: int | None = None) -> str:
     """Return a unique ASCII topic slug derived from name."""
-    return generate_unique_model_slug(session, Topic, name, exclude_id=exclude_topic_id)
+    return generate_unique_model_slug(
+        session,
+        Topic,
+        name,
+        exclude_id=exclude_topic_id,
+        reserved=RESERVED_TOPIC_SLUGS,
+    )
 
 
 def _get_topic_or_404(session: Session, topic_id: int) -> Topic:
@@ -157,14 +189,39 @@ def get_topic_sources(session: Session, topic_id: int) -> list[SourceRead]:
     return _get_topic_sources(session, topic_id)
 
 
-def list_topics_with_counts(session: Session) -> list[tuple[Topic, int]]:
-    """Return every topic with its attached source count, in display order."""
+def get_topics_sources_map(
+    session: Session,
+    topic_ids: Sequence[int],
+) -> dict[int, list[SourceRead]]:
+    """Batch-load attached sources for multiple topics in a single SQL query."""
+    if not topic_ids:
+        return {}
+    stmt = (
+        select(TopicSource.topic_id, Source, TopicSource.is_private)
+        .join(Source, TopicSource.source_id == Source.id)
+        .where(TopicSource.topic_id.in_(topic_ids))  # type: ignore[attr-defined]
+        .order_by(Source.id)
+    )
+    grouped: dict[int, list[SourceRead]] = {tid: [] for tid in topic_ids}
+    for tid, source, is_private in session.exec(stmt).all():
+        grouped.setdefault(tid, []).append(to_source_read(source, is_private=is_private))
+    return grouped
+
+
+def list_topics_with_counts(
+    session: Session,
+    *,
+    theme_id: Any = _ANY_THEME,
+) -> list[tuple[Topic, int]]:
+    """Return topics with their attached source count, in display order."""
     stmt = (
         select(Topic, func.count(TopicSource.source_id))
         .outerjoin(TopicSource, TopicSource.topic_id == Topic.id)
         .group_by(Topic.id)
         .order_by(*topic_ordering())
     )
+    if theme_id is not _ANY_THEME:
+        stmt = stmt.where(topic_group_filter(theme_id))
     return [(topic, int(count)) for topic, count in session.exec(stmt).all()]
 
 
@@ -192,18 +249,25 @@ def create_topic(payload: TopicCreate, session: SessionDep) -> TopicRead:
     else:
         max_cards = DEFAULT_TOPIC_MAX_CARDS
 
-    topic = Topic(
-        name=payload.name,
-        slug=generate_unique_slug(session, payload.name),
-        is_public=payload.is_public,
-        theme_id=payload.theme_id,
-        position=next_topic_position(session, payload.theme_id),
-        max_cards=max_cards,
-    )
-    session.add(topic)
-    session.commit()
-    session.refresh(topic)
-    return to_topic_read(topic, source_count=0)
+    for attempt in range(MAX_SLUG_COMMIT_RETRIES):
+        topic = Topic(
+            name=payload.name,
+            slug=generate_unique_slug(session, payload.name),
+            is_public=payload.is_public,
+            theme_id=payload.theme_id,
+            position=next_topic_position(session, payload.theme_id),
+            max_cards=max_cards,
+        )
+        session.add(topic)
+        try:
+            session.commit()
+            session.refresh(topic)
+            return to_topic_read(topic, source_count=0)
+        except IntegrityError:
+            session.rollback()
+            if attempt + 1 >= MAX_SLUG_COMMIT_RETRIES:
+                raise
+    raise RuntimeError("Unreachable")
 
 
 @router.put("/reorder", response_model=list[TopicRead])
@@ -234,8 +298,15 @@ def reorder_topics(payload: TopicsReorderPayload, session: SessionDep) -> list[T
         session.add(topic)
     session.commit()
 
+    counts = dict(
+        session.exec(
+            select(TopicSource.topic_id, func.count(TopicSource.source_id))
+            .where(TopicSource.topic_id.in_(payload.topic_ids))  # type: ignore[attr-defined]
+            .group_by(TopicSource.topic_id)
+        ).all()
+    )
     return [
-        to_topic_read(by_id[topic_id], source_count=count_topic_sources(session, topic_id))
+        to_topic_read(by_id[topic_id], source_count=int(counts.get(topic_id, 0)))
         for topic_id in payload.topic_ids
     ]
 
@@ -279,6 +350,11 @@ def update_topic(
 def delete_topic(topic_id: int, session: SessionDep) -> Response:
     """Delete a topic and cascade its links and briefings (shared sources remain)."""
     topic = _get_topic_or_404(session, topic_id)
+    if is_topic_refresh_locked(topic_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Une actualisation est déjà en cours pour ce sujet.",
+        )
     session.delete(topic)
     session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

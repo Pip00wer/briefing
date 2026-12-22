@@ -1,10 +1,9 @@
-import { useEffect, useState } from 'react'
-import { ApiError, clonePublicTopic, getPublicTopicBriefing } from '../lib/api'
-import { extractHostname } from '../lib/security'
+import { clonePublicTopic, getPublicTopicBriefing } from '../lib/api'
+import { usePublicResource } from '../lib/usePublicResource'
 import type { PublicTopicBriefingRead, TopicDetailRead } from '../types/api'
 import { BriefingView } from './BriefingView'
-import { CopyIcon, ExternalLinkIcon, GlobeIcon } from './Icons'
-import { SafeExternalLink } from './SafeExternalLink'
+import { CopyIcon, GlobeIcon } from './Icons'
+import { PublicSourcesBar } from './PublicSourcesBar'
 
 interface PublicBriefingPageProps {
   slug: string
@@ -17,66 +16,24 @@ export function PublicBriefingPage({
   onNavigateHome,
   onTopicCloned,
 }: PublicBriefingPageProps) {
-  const [data, setData] = useState<PublicTopicBriefingRead | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [cloning, setCloning] = useState(false)
-  const [cloneError, setCloneError] = useState<string | null>(null)
-  const [clonedTopic, setClonedTopic] = useState<TopicDetailRead | null>(null)
-
-  useEffect(() => {
-    let active = true
-    setLoading(true)
-    setError(null)
-    setCloning(false)
-    setCloneError(null)
-    setClonedTopic(null)
-
-    getPublicTopicBriefing(slug)
-      .then((res) => {
-        if (!active) return
-        setData(res)
-      })
-      .catch((err) => {
-        if (!active) return
-        if (err instanceof ApiError && err.status === 404) {
-          setError('Cette édition publique est introuvable ou n’est plus partagée.')
-        } else {
-          setError(err instanceof Error ? err.message : 'Impossible de charger cette édition publique.')
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false)
-      })
-
-    return () => {
-      active = false
-    }
-  }, [slug])
-
-  const handleClone = async () => {
-    if (!data || cloning) return
-    setCloning(true)
-    setCloneError(null)
-    try {
-      const cloned = await clonePublicTopic(data.slug)
-      if (onTopicCloned) {
-        onTopicCloned(cloned)
-      } else {
-        setClonedTopic(cloned)
-      }
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setCloneError('Authentification requise pour cloner ce sujet dans votre espace.')
-      } else if (err instanceof ApiError && err.status === 404) {
-        setCloneError('Ce sujet public est introuvable ou n’est plus partagé.')
-      } else {
-        setCloneError(err instanceof Error ? err.message : 'Impossible de cloner ce sujet.')
-      }
-    } finally {
-      setCloning(false)
-    }
-  }
+  const {
+    data,
+    loading,
+    error,
+    cloning,
+    cloneError,
+    clonedItem: clonedTopic,
+    handleClone,
+  } = usePublicResource<PublicTopicBriefingRead, TopicDetailRead>({
+    slug,
+    fetchResource: getPublicTopicBriefing,
+    cloneResource: clonePublicTopic,
+    notFoundMessage: 'Cette édition publique est introuvable ou n’est plus partagée.',
+    loadErrorMessage: 'Impossible de charger cette édition publique.',
+    authCloneMessage: 'Authentification requise pour cloner ce sujet dans votre espace.',
+    cloneErrorMessage: 'Impossible de cloner ce sujet.',
+    onCloned: onTopicCloned,
+  })
 
   return (
     <div>
@@ -134,7 +91,7 @@ export function PublicBriefingPage({
         </div>
       )}
 
-      {!loading && data && (
+      {!loading && !error && data && (
         <div>
           <header className="mb-6">
             <div className="flex flex-wrap items-start justify-between gap-4">
@@ -191,21 +148,11 @@ export function PublicBriefingPage({
               </div>
             )}
 
-            {data.sources.length > 0 && (
-              <div className="mt-3 flex flex-wrap items-center gap-2 text-xs" style={{ color: 'var(--ink-muted)' }}>
-                <span>Sources publiques :</span>
-                {data.sources.map((src) => (
-                  <SafeExternalLink
-                    key={src.id}
-                    url={src.url}
-                    className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 transition-colors hover:text-[var(--accent)]"
-                  >
-                    <span>{src.title || extractHostname(src.url)}</span>
-                    <ExternalLinkIcon className="h-3 w-3" />
-                  </SafeExternalLink>
-                ))}
-              </div>
-            )}
+            <PublicSourcesBar
+              sources={data.sources}
+              className="mt-3 flex flex-wrap items-center gap-2 text-xs"
+              style={{ color: 'var(--ink-muted)' }}
+            />
           </header>
 
           <BriefingView topicName={data.name} briefing={data.briefing} />

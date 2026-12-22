@@ -38,13 +38,14 @@
 - **Streaming SSE :** actualisation exécutée uniquement sur l'onglet actif, avec affichage progressif des cartes.
 - **Pages publiques à coût nul :** aucune route publique/partagée ne déclenche de fetch ni d'appel Gemini.
 
-## 5. Modèle de données (4 tables)
+## 5. Modèle de données
 
 | Table | Colonnes | Notes |
 | --- | --- | --- |
-| `topics` | `id`, `name`, `slug` (unique), `is_public` (bool), `created_at` | Sujet de veille ; clonable si `is_public = true`. |
+| `themes` | `id`, `name`, `slug` (unique), `is_public` (bool), `position`, `created_at` | Thème éditorial regroupant plusieurs sous-thèmes en édition composée (aucun appel LLM propre). |
+| `topics` | `id`, `name`, `slug` (unique), `is_public` (bool), `theme_id` (FK nullable `ON DELETE SET NULL`), `position`, `max_cards` (`1..5`), `created_at` | Sujet indépendant (`5` cartes par défaut) ou sous-thème (`3` cartes par défaut) ; accessible/clonable publiquement si `is_public = true` (et thème parent public le cas échéant). |
 | `sources` | `id`, `url` (unique), `type` (`rss` \| `github_release`), `title`, `etag`, `last_modified`, `last_fetched_at`, `last_error`, `last_error_at` | Cache HTTP partagé et santé entre sujets. |
-| `topic_sources` | `topic_id` (FK), `source_id` (FK), `is_private` (bool) | Liaison N-N sujet ↔ source. |
+| `topic_sources` | `topic_id` (FK), `source_id` (FK), `is_private` (bool) | Liaison N-N sujet ↔ source (`is_private` masque le flux dans la playlist/clonage public). |
 | `briefings` | `id`, `topic_id` (FK), `overview`, `cards_json`, `seen_urls_json`, `reading_time_min`, `created_at` | Éditions stockées (la plus récente = édition en cours, les précédentes = historique). |
 
 ## 6. Architecture cible du backend
@@ -64,8 +65,10 @@ backend/
     │   ├── fetcher.py       # Détection GitHub, httpx + ETag, feedparser, trafilatura
     │   └── summarizer.py    # SDK google-genai + sortie structurée BriefingOutput
     └── routers/
-        ├── topics.py        # CRUD sujets + sources (+ partage/clonage public V1)
-        └── briefings.py     # Lecture cache SWR + historique + refresh SSE
+        ├── topics.py        # CRUD sujets/sous-thèmes, réordonnancement + sources
+        ├── themes.py        # CRUD thèmes, édition composée SWR + partage/clonage public
+        ├── briefings.py     # Lecture cache SWR + historique + refresh SSE + sujet public
+        └── models.py        # Découverte, sélection et suivi local des modèles Gemini
 ```
 
 ## 7. Feuille de route incrémentale

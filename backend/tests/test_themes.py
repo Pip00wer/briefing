@@ -355,9 +355,11 @@ def test_public_theme_exposes_only_public_subtopics_and_sources(
     assert section["briefing"]["overview"] == "Édition publique"
     assert data["total_reading_time_min"] == 2
 
-    # Unpublishing the theme hides it again
+    # Unpublishing the theme hides both the theme and its subtopics from /api/public/*
     client.patch(f"/api/themes/{theme['id']}", json={"is_public": False})
     assert client.get(f"/api/public/themes/{theme['slug']}").status_code == 404
+    assert client.get(f"/api/public/{public_sub['slug']}").status_code == 404
+    assert client.post(f"/api/public/{public_sub['slug']}/clone").status_code == 404
 
 
 def test_theme_visibility_can_cascade_to_subtopics(client: TestClient) -> None:
@@ -456,7 +458,14 @@ def test_clone_public_theme_copies_public_subtopics_without_briefings(
 def test_clone_public_topic_preserves_card_cap_and_stays_standalone(
     client: TestClient, db_session: Session
 ) -> None:
-    theme = _create_theme(client, "Tech")
+    private_theme = _create_theme(client, "Brouillon privé", is_public=False)
+    blocked_sub = _create_topic(
+        client, "Confidentiel", theme_id=private_theme["id"], is_public=True
+    )
+    assert client.get(f"/api/public/{blocked_sub['slug']}").status_code == 404
+    assert client.post(f"/api/public/{blocked_sub['slug']}/clone").status_code == 404
+
+    theme = _create_theme(client, "Tech", is_public=True)
     sub = _create_topic(client, "IA", theme_id=theme["id"], is_public=True)
     assert sub["max_cards"] == 3
 
@@ -467,6 +476,43 @@ def test_clone_public_topic_preserves_card_cap_and_stays_standalone(
     assert payload["max_cards"] == 3
     row = db_session.get(Topic, payload["id"])
     assert row is not None and row.theme_id is None
+
+
+def test_theme_slug_fallback_reserved_topic_slugs_and_delete_lock_guard(
+    client: TestClient, test_engine: Any
+) -> None:
+    from app.routers import briefings as briefings_router
+    from app.routers import topics as topics_router
+
+    emoji_theme = _create_theme(client, "🗞️")
+    assert emoji_theme["slug"] == "theme"
+
+    reserved_topic = _create_topic(client, "Thème")
+    assert reserved_topic["slug"] == "theme-2"
+
+    sub = _create_topic(client, "Édition live", theme_id=emoji_theme["id"])
+    lock = topics_router.get_topic_refresh_lock(sub["id"])
+
+    async def _exercise_locked_deletes() -> None:
+        async with lock:
+            assert client.delete(f"/api/topics/{sub['id']}").status_code == 409
+            assert (
+                client.delete(f"/api/themes/{emoji_theme['id']}?delete_subtopics=true").status_code
+                == 409
+            )
+
+    asyncio.run(_exercise_locked_deletes())
+
+    # Detaching subtopics when deleting a theme remains allowed, and persisting a briefing
+    # for a deleted topic returns None cleanly instead of raising a ForeignKey IntegrityError.
+    assert client.delete(f"/api/topics/{sub['id']}").status_code == 204
+    saved = briefings_router._persist_briefing_and_sources(
+        test_engine,
+        sub["id"],
+        BriefingOutput(overview="Orphelin", reading_time_min=1, cards=[_card("X")]),
+        [],
+    )
+    assert saved is None
 
 
 # ---------------------------------------------------------------------------

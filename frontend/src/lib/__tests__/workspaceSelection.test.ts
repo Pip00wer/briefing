@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import {
+  applyLiveBriefingsToThemeDetail,
   getAllOrderedTopics,
   getStandaloneTopics,
   moveItemByDirection,
   patchThemeDetailBriefing,
   resolveWorkspaceSelection,
+  upsertStreamingCard,
+  type WorkspaceSelection,
 } from '../workspaceSelection'
-import type { BriefingRead, ThemeDetailRead, ThemeRead, TopicRead } from '../../types/api'
+import type { BriefingCard, BriefingRead, ThemeDetailRead, ThemeRead, TopicRead } from '../../types/api'
 
 function makeTopic(
   id: number,
@@ -131,5 +134,37 @@ describe('workspaceSelection helpers', () => {
 
     // Unrelated topic returns same reference unchanged
     expect(patchThemeDetailBriefing(detail, 999, freshBriefing)).toBe(detail)
+
+    // Preserves newer live SSE briefings if a stale GET /api/themes/{id} resolves later
+    const liveMap = new Map<number, BriefingRead>([[12, freshBriefing]])
+    const reconciled = applyLiveBriefingsToThemeDetail(detail, liveMap)
+    expect(reconciled.sections[1].briefing).toEqual(freshBriefing)
+    expect(reconciled.total_reading_time_min).toBe(5)
+    // Does not overwrite an already up-to-date or newer briefing
+    expect(applyLiveBriefingsToThemeDetail(reconciled, liveMap)).toBe(reconciled)
+  })
+
+  it('preserves current selection object identity when preferred points to the same item', () => {
+    const solo = makeTopic(20, 'Python', null)
+    const current: WorkspaceSelection = { kind: 'topic', id: 20 }
+    const resolved = resolveWorkspaceSelection([], [solo], {
+      preferred: { kind: 'topic', id: 20 },
+      current,
+    })
+    expect(resolved).toBe(current)
+  })
+
+  it('upserts streaming cards by index without sparse holes', () => {
+    const cardA: BriefingCard = {
+      title: 'A',
+      bullets: ['1', '2'],
+      deep_dive: 'D',
+      sources: [],
+      has_paywall: false,
+    }
+    const cardB: BriefingCard = { ...cardA, title: 'B' }
+    const step1 = upsertStreamingCard([], { index: 0, total: 2, card: cardA })
+    const step2 = upsertStreamingCard(step1, { index: 1, total: 2, card: cardB })
+    expect(step2.map((c) => c.title)).toEqual(['A', 'B'])
   })
 })

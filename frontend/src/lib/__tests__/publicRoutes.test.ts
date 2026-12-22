@@ -35,6 +35,7 @@ describe('parsePublicRoute', () => {
   it('returns null for non-public or malformed paths', () => {
     expect(parsePublicRoute('/')).toBeNull()
     expect(parsePublicRoute('/p/')).toBeNull()
+    expect(parsePublicRoute('/p/theme')).toBeNull()
     expect(parsePublicRoute('/p/theme/')).toBeNull()
     expect(parsePublicRoute('/p/theme/foo/bar')).toBeNull()
     expect(parsePublicRoute('/topics/1')).toBeNull()

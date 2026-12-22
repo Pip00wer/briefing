@@ -15,7 +15,7 @@ function decodeSlugSegment(raw: string): string {
  * `/p/theme/{slug}` is matched before `/p/{slug}` so "theme" is never ambiguous.
  */
 export function parsePublicRoute(pathname: string): PublicRoute | null {
-  if (pathname === '/p/theme/') {
+  if (pathname === '/p/theme' || pathname === '/p/theme/') {
     return null
   }
   const themeMatch = pathname.match(/^\/p\/theme\/([^/]+)\/?$/)

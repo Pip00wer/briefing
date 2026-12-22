@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { BatchRefreshProgress } from '../lib/batchRefresh'
 import { formatShortDate } from '../lib/security'
+import { useCollapsibleSections } from '../lib/useCollapsibleSections'
 import type {
   BriefingCard,
   SseErrorEvent,
@@ -53,6 +54,7 @@ interface ThemeViewProps {
   onRefreshSection: (topicId: number) => void
   onCancelSectionStream: () => void
   onOpenPublicThemeSlug?: (slug: string) => void
+  onCopyFallback?: (url: string) => void
 }
 
 export function ThemeView({
@@ -82,33 +84,40 @@ export function ThemeView({
   onRefreshSection,
   onCancelSectionStream,
   onOpenPublicThemeSlug,
+  onCopyFallback,
 }: ThemeViewProps) {
   const [isRenaming, setIsRenaming] = useState(false)
   const [renameValue, setRenameValue] = useState(theme.name)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [copiedPublicUrl, setCopiedPublicUrl] = useState(false)
-  const [collapsedSections, setCollapsedSections] = useState<Set<number>>(new Set())
+
+  const allSectionIds = useMemo(
+    () => theme.sections.map((section) => section.topic.id),
+    [theme.sections],
+  )
+  const {
+    collapsedKeys: collapsedSections,
+    toggleSection,
+    expandSection,
+    areAllCollapsed,
+    toggleAllSections,
+  } = useCollapsibleSections(allSectionIds, theme.id)
 
   // Reset transient inline UI states when switching themes.
   useEffect(() => {
     setIsRenaming(false)
     setConfirmingDelete(false)
     setCopiedPublicUrl(false)
-    setCollapsedSections(new Set())
   }, [theme.id])
 
   // Auto-expand any section currently streaming so cards appear live.
   useEffect(() => {
-    const activeTopicId = streamingTopicId ?? batchProgress?.currentTopicId ?? null
+    const activeTopicId =
+      streamingTopicId ?? (isBatchRefreshing ? (batchProgress?.currentTopicId ?? null) : null)
     if (activeTopicId === null) return
     if (!theme.sections.some((section) => section.topic.id === activeTopicId)) return
-    setCollapsedSections((prev) => {
-      if (!prev.has(activeTopicId)) return prev
-      const next = new Set(prev)
-      next.delete(activeTopicId)
-      return next
-    })
-  }, [streamingTopicId, batchProgress, theme.sections])
+    expandSection(activeTopicId)
+  }, [streamingTopicId, isBatchRefreshing, batchProgress, theme.sections, expandSection])
 
   const handleRenameSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -125,40 +134,7 @@ export function ThemeView({
       setCopiedPublicUrl(true)
       window.setTimeout(() => setCopiedPublicUrl(false), 2000)
     } catch {
-      // Fallback: ignore clipboard unavailability
-    }
-  }
-
-  const toggleSection = (topicId: number) => {
-    setCollapsedSections((prev) => {
-      const next = new Set(prev)
-      if (next.has(topicId)) {
-        next.delete(topicId)
-      } else {
-        next.add(topicId)
-      }
-      return next
-    })
-  }
-
-  const expandSectionAndScroll = (topicId: number) => {
-    setCollapsedSections((prev) => {
-      if (!prev.has(topicId)) return prev
-      const next = new Set(prev)
-      next.delete(topicId)
-      return next
-    })
-  }
-
-  const allSectionIds = theme.sections.map((section) => section.topic.id)
-  const areAllCollapsed =
-    allSectionIds.length > 0 && allSectionIds.every((id) => collapsedSections.has(id))
-
-  const toggleAllSections = () => {
-    if (areAllCollapsed) {
-      setCollapsedSections(new Set())
-    } else {
-      setCollapsedSections(new Set(allSectionIds))
+      onCopyFallback?.(fullUrl)
     }
   }
 
@@ -492,7 +468,7 @@ export function ThemeView({
                   <a
                     key={topic.id}
                     href={`#section-${topic.id}`}
-                    onClick={() => expandSectionAndScroll(topic.id)}
+                    onClick={() => expandSection(topic.id)}
                     className="group flex items-center justify-between gap-3 rounded-lg border px-3 py-2 text-xs transition-colors hover:border-[var(--accent)]"
                     style={{
                       borderColor: isLive ? 'var(--accent)' : 'var(--border-rule)',

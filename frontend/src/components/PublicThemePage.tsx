@@ -1,16 +1,12 @@
-import { useEffect, useState } from 'react'
-import { ApiError, clonePublicTheme, getPublicThemeBriefing } from '../lib/api'
-import { extractHostname, formatShortDate } from '../lib/security'
+import { useMemo } from 'react'
+import { clonePublicTheme, getPublicThemeBriefing } from '../lib/api'
+import { formatShortDate } from '../lib/security'
+import { useCollapsibleSections } from '../lib/useCollapsibleSections'
+import { usePublicResource } from '../lib/usePublicResource'
 import type { PublicThemeBriefingRead, ThemeRead } from '../types/api'
 import { BriefingView } from './BriefingView'
-import {
-  ChevronDownIcon,
-  ChevronRightIcon,
-  CopyIcon,
-  ExternalLinkIcon,
-  GlobeIcon,
-} from './Icons'
-import { SafeExternalLink } from './SafeExternalLink'
+import { ChevronDownIcon, ChevronRightIcon, CopyIcon, GlobeIcon } from './Icons'
+import { PublicSourcesBar } from './PublicSourcesBar'
 
 interface PublicThemePageProps {
   slug: string
@@ -23,103 +19,36 @@ export function PublicThemePage({
   onNavigateHome,
   onThemeCloned,
 }: PublicThemePageProps) {
-  const [data, setData] = useState<PublicThemeBriefingRead | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [cloning, setCloning] = useState(false)
-  const [cloneError, setCloneError] = useState<string | null>(null)
-  const [clonedTheme, setClonedTheme] = useState<ThemeRead | null>(null)
-  const [collapsedSections, setCollapsedSections] = useState<Set<string>>(new Set())
+  const {
+    data,
+    loading,
+    error,
+    cloning,
+    cloneError,
+    clonedItem: clonedTheme,
+    handleClone,
+  } = usePublicResource<PublicThemeBriefingRead, ThemeRead>({
+    slug,
+    fetchResource: getPublicThemeBriefing,
+    cloneResource: clonePublicTheme,
+    notFoundMessage: 'Ce thème public est introuvable ou n’est plus partagé.',
+    loadErrorMessage: 'Impossible de charger ce thème public.',
+    authCloneMessage: 'Authentification requise pour cloner ce thème dans votre espace.',
+    cloneErrorMessage: 'Impossible de cloner ce thème.',
+    onCloned: onThemeCloned,
+  })
 
-  useEffect(() => {
-    let active = true
-    setLoading(true)
-    setError(null)
-    setCloning(false)
-    setCloneError(null)
-    setClonedTheme(null)
-    setCollapsedSections(new Set())
-
-    getPublicThemeBriefing(slug)
-      .then((res) => {
-        if (!active) return
-        setData(res)
-      })
-      .catch((err) => {
-        if (!active) return
-        if (err instanceof ApiError && err.status === 404) {
-          setError('Ce thème public est introuvable ou n’est plus partagé.')
-        } else {
-          setError(
-            err instanceof Error ? err.message : 'Impossible de charger ce thème public.',
-          )
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false)
-      })
-
-    return () => {
-      active = false
-    }
-  }, [slug])
-
-  const handleClone = async () => {
-    if (!data || cloning) return
-    setCloning(true)
-    setCloneError(null)
-    try {
-      const cloned = await clonePublicTheme(data.slug)
-      if (onThemeCloned) {
-        onThemeCloned(cloned)
-      } else {
-        setClonedTheme(cloned)
-      }
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setCloneError('Authentification requise pour cloner ce thème dans votre espace.')
-      } else if (err instanceof ApiError && err.status === 404) {
-        setCloneError('Ce thème public est introuvable ou n’est plus partagé.')
-      } else {
-        setCloneError(err instanceof Error ? err.message : 'Impossible de cloner ce thème.')
-      }
-    } finally {
-      setCloning(false)
-    }
-  }
-
-  const toggleSection = (sectionKey: string) => {
-    setCollapsedSections((prev) => {
-      const next = new Set(prev)
-      if (next.has(sectionKey)) {
-        next.delete(sectionKey)
-      } else {
-        next.add(sectionKey)
-      }
-      return next
-    })
-  }
-
-  const expandSection = (sectionKey: string) => {
-    setCollapsedSections((prev) => {
-      if (!prev.has(sectionKey)) return prev
-      const next = new Set(prev)
-      next.delete(sectionKey)
-      return next
-    })
-  }
-
-  const allSectionKeys = data?.sections.map((section) => section.slug) ?? []
-  const areAllCollapsed =
-    allSectionKeys.length > 0 && allSectionKeys.every((key) => collapsedSections.has(key))
-
-  const toggleAllSections = () => {
-    if (areAllCollapsed) {
-      setCollapsedSections(new Set())
-    } else {
-      setCollapsedSections(new Set(allSectionKeys))
-    }
-  }
+  const allSectionKeys = useMemo(
+    () => data?.sections.map((section) => section.slug) ?? [],
+    [data],
+  )
+  const {
+    collapsedKeys: collapsedSections,
+    toggleSection,
+    expandSection,
+    areAllCollapsed,
+    toggleAllSections,
+  } = useCollapsibleSections(allSectionKeys, slug)
 
   return (
     <div>
@@ -177,7 +106,7 @@ export function PublicThemePage({
         </div>
       )}
 
-      {!loading && data && (
+      {!loading && !error && data && (
         <div>
           <header className="mb-6">
             <div className="flex flex-wrap items-start justify-between gap-4">
@@ -418,27 +347,14 @@ export function PublicThemePage({
 
                     {!isCollapsed && (
                       <div>
-                        {section.sources.length > 0 && (
-                          <div
-                            className="flex flex-wrap items-center gap-2 border-b px-5 py-3 text-xs sm:px-7"
-                            style={{
-                              borderColor: 'var(--border-rule)',
-                              color: 'var(--ink-muted)',
-                            }}
-                          >
-                            <span>Sources publiques :</span>
-                            {section.sources.map((src) => (
-                              <SafeExternalLink
-                                key={src.id}
-                                url={src.url}
-                                className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 transition-colors hover:text-[var(--accent)]"
-                              >
-                                <span>{src.title || extractHostname(src.url)}</span>
-                                <ExternalLinkIcon className="h-3 w-3" />
-                              </SafeExternalLink>
-                            ))}
-                          </div>
-                        )}
+                        <PublicSourcesBar
+                          sources={section.sources}
+                          className="flex flex-wrap items-center gap-2 border-b px-5 py-3 text-xs sm:px-7"
+                          style={{
+                            borderColor: 'var(--border-rule)',
+                            color: 'var(--ink-muted)',
+                          }}
+                        />
 
                         <BriefingView
                           topicName={section.name}
