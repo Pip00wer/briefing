@@ -659,3 +659,118 @@ def test_fetch_source_sorts_by_published_at_filters_stale_and_strips_tracking() 
         ]
 
     asyncio.run(run())
+
+
+def test_fetch_source_rejects_html_and_malformed_empty_feeds_as_errors() -> None:
+    html_page = (
+        b"<!DOCTYPE html><html><head><title>Home</title></head>"
+        b"<body><h1>Blog</h1></body></html>"
+    )
+    xhtml_page = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml">'
+        b"<head><title>XHTML Home</title></head><body><p>Not a feed</p></body></html>"
+    )
+    broken_xml = b'<?xml version="1.0"?><rss version="2.0"><channel><item><title>Broken'
+    empty_valid_atom = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<feed xmlns="http://www.w3.org/2005/Atom"><title>Empty Repo</title></feed>'
+    )
+    bozo_with_entry = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Slightly Malformed</title>
+    <item>
+      <title>Valid entry & unescaped ampersand</title>
+      <link>https://news.example.com/articles/bozo-ok</link>
+      <pubDate>{_recent_rfc2822(1)}</pubDate>
+      <description>Résumé malgré une erreur XML mineure.</description>
+    </item>
+  </channel>
+</rss>
+""".encode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/html":
+            return httpx.Response(200, headers={"Content-Type": "text/html"}, content=html_page)
+        if path == "/xhtml":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/xhtml+xml"},
+                content=xhtml_page,
+            )
+        if path == "/broken":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/xml"},
+                content=broken_xml,
+            )
+        if path == "/empty-atom":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/atom+xml"},
+                content=empty_valid_atom,
+            )
+        if path == "/bozo-ok":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/rss+xml"},
+                content=bozo_with_entry,
+            )
+        return httpx.Response(404)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            html_res = await fetch_source(
+                "https://news.example.com/html",
+                client=client,
+                fetch_articles=False,
+                resolver=_public_dns,
+            )
+            xhtml_res = await fetch_source(
+                "https://news.example.com/xhtml",
+                client=client,
+                fetch_articles=False,
+                resolver=_public_dns,
+            )
+            broken_res = await fetch_source(
+                "https://news.example.com/broken",
+                client=client,
+                fetch_articles=False,
+                resolver=_public_dns,
+            )
+            empty_res = await fetch_source(
+                "https://news.example.com/empty-atom",
+                client=client,
+                fetch_articles=False,
+                resolver=_public_dns,
+            )
+            bozo_ok_res = await fetch_source(
+                "https://news.example.com/bozo-ok",
+                client=client,
+                fetch_articles=False,
+                resolver=_public_dns,
+            )
+
+        assert html_res.status == "error"
+        assert html_res.status_code == 200
+        assert html_res.error is not None and "HTML" in html_res.error
+
+        assert xhtml_res.status == "error"
+        assert xhtml_res.status_code == 200
+        assert xhtml_res.error is not None and "HTML" in xhtml_res.error
+
+        assert broken_res.status == "error"
+        assert broken_res.status_code == 200
+        assert broken_res.error is not None and "invalide" in broken_res.error.lower()
+
+        assert empty_res.status == "ok"
+        assert empty_res.feed_title == "Empty Repo"
+        assert empty_res.items == []
+
+        assert bozo_ok_res.status == "ok"
+        assert len(bozo_ok_res.items) == 1
+        assert bozo_ok_res.items[0].url == "https://news.example.com/articles/bozo-ok"
+
+    asyncio.run(run())
