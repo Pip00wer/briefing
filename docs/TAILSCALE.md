@@ -7,7 +7,7 @@ Ce guide explique comment exposer **Briefing Personnel** sur votre téléphone (
 - **Zéro port exposé sur l'hôte** : [`docker-compose.tailscale.yml`](../docker-compose.tailscale.yml) supprime totalement les ports `80`/`443` du [`docker-compose.yml`](../docker-compose.yml) de base.
 - **Sidecar isolé en mode userspace** : le conteneur `tailscale` tourne avec `TS_USERSPACE=true` (pas de `/dev/net/tun`, pas de privilège `NET_ADMIN`) et `TS_ACCEPT_DNS=false` (le DNS Docker `backend:8000` reste intact).
 - **100 % privé, sans Funnel** : [`tailscale/serve.json`](../tailscale/serve.json) fixe explicitement `"AllowFunnel": false`.
-- **Défense en profondeur** : [`Caddyfile.tailscale`](../Caddyfile.tailscale) écoute uniquement sur `127.0.0.1:8080` dans le namespace réseau du sidecar, active HSTS et impose **`basic_auth` sans exception** (aucun bypass `localhost` / `127.0.0.1`) sur toutes les routes privées et d'écriture.
+- **Défense en profondeur** : [`Caddyfile.tailscale`](../Caddyfile.tailscale) écoute uniquement sur `127.0.0.1:8080` dans le namespace réseau du sidecar, active HSTS, `CSP`, `COOP`/`CORP`, bloque les mutations `Sec-Fetch-Site: cross-site` (également vérifiées côté FastAPI avec `Origin`) et impose **`basic_auth` sans exception** (aucun bypass `localhost` / `127.0.0.1`) sur toutes les routes privées et d'écriture.
 - **Pages `/p/*` confinées au Tailnet** : accessibles en lecture seule sans mot de passe, uniquement depuis votre Tailnet.
 - **Aucun secret Tailscale dans `.env` par défaut** : l'enrôlement se fait par lien interactif dans les logs Docker.
 

@@ -1,10 +1,11 @@
 """FastAPI entrypoint for the personal briefing backend."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.config import get_settings
@@ -12,6 +13,20 @@ from app.database import SessionDep, init_db
 from app.routers import briefings, models, themes, topics
 
 settings = get_settings()
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _normalize_origin(raw: str) -> str:
+    return raw.strip().rstrip("/").lower()
+
+
+def _is_same_origin(request: Request, origin: str) -> bool:
+    host = (request.headers.get("host") or "").strip().lower()
+    if not host:
+        return False
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    scheme = forwarded_proto if forwarded_proto in {"http", "https"} else request.url.scheme.lower()
+    return origin == f"{scheme}://{host}"
 
 
 @asynccontextmanager
@@ -26,6 +41,38 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def csrf_origin_guard(
+    request: Request,
+    call_next: Callable[[Request], Awaitable[Response]],
+) -> Response:
+    """Reject cross-site browser mutations using Fetch Metadata and Origin checks."""
+    if request.method.upper() in _MUTATING_METHODS:
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Cross-site mutation blocked"},
+            )
+
+        raw_origin = request.headers.get("origin")
+        if raw_origin is not None:
+            origin = _normalize_origin(raw_origin)
+            allowed_origins = {
+                _normalize_origin(item) for item in get_settings().cors_origins_list
+            }
+            if not origin or origin == "null" or (
+                origin not in allowed_origins and not _is_same_origin(request, origin)
+            ):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Cross-origin mutation blocked"},
+                )
+
+    return await call_next(request)
+
 
 app.add_middleware(
     CORSMiddleware,
