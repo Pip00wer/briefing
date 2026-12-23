@@ -7,12 +7,23 @@
 	header {
 		# Retire l'en-tête Server pour limiter la divulgation d'informations
 		-Server
-		# En-têtes de sécurité de base
+		# En-têtes de sécurité de base et isolation navigateur
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 	}
+
+	# Bloque les mutations cross-site (CSRF / formulaire depuis un autre onglet)
+	@cross_site_mutation {
+		path /api/*
+		method POST PUT PATCH DELETE
+		header Sec-Fetch-Site cross-site
+	}
+	respond @cross_site_mutation "Forbidden" 403
 
 	# N'envoie pas HSTS en local sur localhost / 127.0.0.1
 	@not_localhost {

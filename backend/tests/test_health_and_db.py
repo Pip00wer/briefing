@@ -287,3 +287,71 @@ def test_init_db_migrates_topic_source_cache_columns_selectively_and_idempotentl
         assert etag_after == '"v2"'
     finally:
         legacy_engine.dispose()
+
+
+def test_csrf_origin_guard_blocks_cross_site_and_foreign_origin_mutations(
+    client: TestClient,
+) -> None:
+    # 1. Cross-site Fetch Metadata on mutating POST (e.g. HTML form from another tab) -> 403
+    blocked_refresh = client.post(
+        "/api/topics/1/briefing/refresh",
+        headers={
+            "Sec-Fetch-Site": "cross-site",
+            "Origin": "https://evil.example",
+        },
+    )
+    assert blocked_refresh.status_code == 403
+
+    # 2. Foreign Origin even without Sec-Fetch-Site header -> 403
+    blocked_origin = client.post(
+        "/api/topics",
+        json={"name": "Malicious"},
+        headers={"Origin": "https://evil.example"},
+    )
+    assert blocked_origin.status_code == 403
+
+    # 3. Different local port (same-site but untrusted port) -> 403
+    blocked_local_port = client.post(
+        "/api/topics",
+        json={"name": "Other Local App"},
+        headers={
+            "Sec-Fetch-Site": "same-site",
+            "Origin": "http://localhost:3000",
+        },
+    )
+    assert blocked_local_port.status_code == 403
+
+    # 4. Sandboxed iframe Origin: null -> 403
+    blocked_null = client.post(
+        "/api/topics",
+        json={"name": "Sandboxed"},
+        headers={"Origin": "null"},
+    )
+    assert blocked_null.status_code == 403
+
+    # 5. Same-origin browser request (including behind HTTPS reverse proxy) -> allowed
+    same_origin = client.post(
+        "/api/topics",
+        json={"name": "Sujet légitime"},
+        headers={
+            "Host": "briefing.my-tailnet.ts.net",
+            "X-Forwarded-Proto": "https",
+            "Sec-Fetch-Site": "same-origin",
+            "Origin": "https://briefing.my-tailnet.ts.net",
+        },
+    )
+    assert same_origin.status_code == 201
+
+    # 6. Configured local dev CORS origin (Vite) -> allowed
+    vite_origin = client.post(
+        "/api/topics",
+        json={"name": "Sujet Vite"},
+        headers={
+            "Sec-Fetch-Site": "same-site",
+            "Origin": "http://localhost:5173",
+        },
+    )
+    assert vite_origin.status_code == 201
+
+    # 7. Safe GET requests remain allowed even when navigated cross-site (e.g. shared link)
+    assert client.get("/health", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 200
