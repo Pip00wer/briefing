@@ -604,6 +604,9 @@ def _reconcile_output(output: BriefingOutput, items: Sequence[FetchedItem]) -> B
         if not raw:
             continue
         by_url.setdefault(raw, item)
+        clean = normalize_article_url(raw, canonical=False)
+        if clean:
+            by_url.setdefault(clean, item)
         canonical = normalize_article_url(raw)
         if canonical:
             by_url.setdefault(canonical, item)
@@ -620,10 +623,11 @@ def _reconcile_output(output: BriefingOutput, items: Sequence[FetchedItem]) -> B
             matched = by_url.get(raw_url) or by_url.get(canonical_src_url)
             if matched is None:
                 continue
-            matched_url = normalize_article_url(matched.url) or matched.url.strip()
-            if matched_url in seen_urls:
+            matched_key = normalize_article_url(matched.url) or matched.url.strip()
+            if matched_key in seen_urls:
                 continue
-            seen_urls.add(matched_url)
+            seen_urls.add(matched_key)
+            matched_url = normalize_article_url(matched.url, canonical=False) or matched.url.strip()
             reconciled_sources.append(
                 SourceRef(
                     title=src.title.strip() or matched.title,

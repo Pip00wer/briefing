@@ -840,6 +840,16 @@ def test_reconcile_output_matches_canonical_url_despite_tracking_params() -> Non
     assert output is not None
     assert output.cards[0].sources[0].url == "https://example.com/story?id=10"
 
+    # Also matches www. and trailing-slash variations without retry, preserving publisher URL
+    www_item = _sample_item(url="https://www.example.com/story/")
+    gemini_variant = _sample_output_json(url="https://example.com/story")
+    www_client = _FakeGenAIClient(lambda **_kw: SimpleNamespace(text=gemini_variant))
+
+    www_output = asyncio.run(summarizer.summarize_items("Tech", [www_item], client=www_client))
+    assert www_output is not None
+    assert len(www_client.models.calls) == 1
+    assert www_output.cards[0].sources[0].url == "https://www.example.com/story/"
+
 
 def test_sse_refresh_deduplicates_across_n_editions_and_uncited_items(
     client: TestClient,

@@ -65,10 +65,36 @@ def test_normalize_source_url(raw_url: str, expected_url: str, expected_type: st
             "https://news.google.com/rss/articles/CBMiTestWrapper123?oc=5",
             "https://news.google.com/rss/articles/CBMiTestWrapper123?oc=5",
         ),
+        (
+            "https://WWW.Example.com/news/story/?utm_source=rss#top",
+            "https://example.com/news/story",
+        ),
+        (
+            "https://www.lemonde.fr/tech/article///",
+            "https://lemonde.fr/tech/article",
+        ),
+        (
+            "https://www.example.com/",
+            "https://example.com/",
+        ),
+        (
+            "https://www.com/path/",
+            "https://www.com/path",
+        ),
     ],
 )
 def test_normalize_article_url(raw_url: str, expected_url: str) -> None:
     assert normalize_article_url(raw_url) == expected_url
+
+
+def test_normalize_article_url_non_canonical_preserves_www_and_trailing_slash() -> None:
+    assert (
+        normalize_article_url(
+            "HTTPS://WWW.Example.com:443/news/story/?utm_source=rss&id=7#section",
+            canonical=False,
+        )
+        == "https://www.example.com/news/story/?id=7"
+    )
 
 
 def test_topics_crud_and_unique_slugs(client: TestClient) -> None:
