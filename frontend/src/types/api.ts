@@ -1,5 +1,6 @@
 export type SourceType = 'rss' | 'github_release'
 export type KeywordLang = 'fr' | 'en'
+export type TopicLanguage = 'fr' | 'en'
 
 export interface SourceRef {
   title: string
@@ -43,6 +44,7 @@ export interface SourceRead {
   last_fetched_at: string | null
   last_error: string | null
   last_error_at: string | null
+  shared_with_topics?: string[]
 }
 
 export interface PublicSourceRead {
@@ -62,6 +64,8 @@ export interface TopicRead {
   theme_id: number | null
   position: number
   max_cards: number
+  editorial_focus?: string | null
+  language?: TopicLanguage
 }
 
 export interface TopicDetailRead extends TopicRead {
@@ -80,6 +84,8 @@ export interface TopicCreatePayload {
   is_public?: boolean
   theme_id?: number | null
   max_cards?: number | null
+  editorial_focus?: string | null
+  language?: TopicLanguage
 }
 
 export interface TopicClonePayload {
@@ -91,6 +97,8 @@ export interface TopicUpdatePayload {
   is_public?: boolean
   theme_id?: number | null
   max_cards?: number
+  editorial_focus?: string | null
+  language?: TopicLanguage
 }
 
 export interface TopicsReorderPayload {

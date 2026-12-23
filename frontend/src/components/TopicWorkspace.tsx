@@ -45,6 +45,7 @@ import type {
   ThemeDetailRead,
   ThemeRead,
   TopicDetailRead,
+  TopicLanguage,
   TopicRead,
 } from '../types/api'
 import { BriefingView } from './BriefingView'
@@ -128,6 +129,8 @@ export function TopicWorkspace({
   // Topic rename / delete / settings state
   const [isRenamingTopic, setIsRenamingTopic] = useState(false)
   const [renameTopicValue, setRenameTopicValue] = useState('')
+  const [isEditingEditorialFocus, setIsEditingEditorialFocus] = useState(false)
+  const [editorialFocusValue, setEditorialFocusValue] = useState('')
   const [confirmingDeleteTopic, setConfirmingDeleteTopic] = useState(false)
   const [copiedPublicUrl, setCopiedPublicUrl] = useState(false)
   const [updatingTopicMeta, setUpdatingTopicMeta] = useState(false)
@@ -311,6 +314,7 @@ export function TopicWorkspace({
       setErrorEvent(null)
     }
     setIsRenamingTopic(false)
+    setIsEditingEditorialFocus(false)
     setConfirmingDeleteTopic(false)
     setCopiedPublicUrl(false)
 
@@ -702,6 +706,49 @@ export function TopicWorkspace({
     } finally {
       setUpdatingTopicMeta(false)
     }
+  }
+
+  const handleChangeTopicLanguage = async (language: TopicLanguage) => {
+    if (!topicDetail || (topicDetail.language ?? 'fr') === language) return
+    setUpdatingTopicMeta(true)
+    setGlobalError(null)
+    try {
+      const updated = await updateTopic(topicDetail.id, { language })
+      setTopicDetail((prev) => (prev ? { ...prev, language: updated.language } : prev))
+      await refreshWorkspaceLists({ kind: 'topic', id: updated.id })
+    } catch (err) {
+      setGlobalError(
+        err instanceof Error ? err.message : 'Impossible de modifier la langue de synthèse.',
+      )
+    } finally {
+      setUpdatingTopicMeta(false)
+    }
+  }
+
+  const handleSaveEditorialFocus = async (nextFocus: string | null) => {
+    if (!topicDetail) return
+    setUpdatingTopicMeta(true)
+    setGlobalError(null)
+    try {
+      const updated = await updateTopic(topicDetail.id, { editorial_focus: nextFocus })
+      setTopicDetail((prev) =>
+        prev ? { ...prev, editorial_focus: updated.editorial_focus } : prev,
+      )
+      setIsEditingEditorialFocus(false)
+      await refreshWorkspaceLists({ kind: 'topic', id: updated.id })
+    } catch (err) {
+      setGlobalError(
+        err instanceof Error ? err.message : 'Impossible d’enregistrer la consigne éditoriale.',
+      )
+    } finally {
+      setUpdatingTopicMeta(false)
+    }
+  }
+
+  const handleEditorialFocusSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const cleaned = editorialFocusValue.trim()
+    await handleSaveEditorialFocus(cleaned || null)
   }
 
   const handleDeleteTopic = async () => {
@@ -1655,6 +1702,147 @@ export function TopicWorkspace({
                       </button>
                     </div>
                   </div>
+
+                  <div className="inline-flex items-center gap-1.5">
+                    <span>Langue :</span>
+                    <div
+                      role="group"
+                      aria-label="Langue de synthèse du sujet"
+                      className="inline-flex rounded-md border p-0.5"
+                      style={{
+                        borderColor: 'var(--border-rule)',
+                        backgroundColor: 'var(--bg-surface)',
+                      }}
+                    >
+                      {(['fr', 'en'] as const).map((langOption) => {
+                        const isSelected = (topicDetail.language ?? 'fr') === langOption
+                        return (
+                          <button
+                            key={langOption}
+                            type="button"
+                            disabled={updatingTopicMeta}
+                            onClick={() => handleChangeTopicLanguage(langOption)}
+                            aria-pressed={isSelected}
+                            className="rounded px-2 py-0.5 font-medium uppercase transition-colors cursor-pointer"
+                            style={{
+                              backgroundColor: isSelected ? 'var(--accent-soft)' : 'transparent',
+                              color: isSelected ? 'var(--accent)' : 'var(--ink-muted)',
+                            }}
+                          >
+                            {langOption.toUpperCase()}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Editorial focus inline control */}
+                <div className="mt-2.5 text-xs" style={{ color: 'var(--ink-muted)' }}>
+                  {isEditingEditorialFocus ? (
+                    <form
+                      onSubmit={handleEditorialFocusSubmit}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape' && !updatingTopicMeta) {
+                          setIsEditingEditorialFocus(false)
+                        }
+                      }}
+                      className="space-y-2 rounded-lg border p-3"
+                      style={{
+                        borderColor: 'var(--border-rule)',
+                        backgroundColor: 'var(--bg-surface)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="topic-editorial-focus"
+                          className="font-medium"
+                          style={{ color: 'var(--ink-secondary)' }}
+                        >
+                          Consigne éditoriale
+                        </label>
+                        <span>{editorialFocusValue.length}/300</span>
+                      </div>
+                      <textarea
+                        id="topic-editorial-focus"
+                        rows={2}
+                        autoFocus
+                        maxLength={300}
+                        value={editorialFocusValue}
+                        onChange={(e) => setEditorialFocusValue(e.target.value)}
+                        placeholder="Ex. Focus technique & business, ignorer les rumeurs ou l’actu purement tech déjà couverte ailleurs"
+                        className="w-full resize-none rounded-md border px-2.5 py-1.5 text-xs leading-relaxed outline-none focus:ring-1"
+                        style={{
+                          borderColor: 'var(--border-rule)',
+                          backgroundColor: 'var(--bg-paper)',
+                          color: 'var(--ink-primary)',
+                        }}
+                      />
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="submit"
+                          disabled={updatingTopicMeta}
+                          className="rounded-md px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
+                          style={{ backgroundColor: 'var(--accent)' }}
+                        >
+                          Enregistrer
+                        </button>
+                        {topicDetail.editorial_focus && (
+                          <button
+                            type="button"
+                            disabled={updatingTopicMeta}
+                            onClick={() => handleSaveEditorialFocus(null)}
+                            className="rounded-md border px-2.5 py-1 text-xs disabled:opacity-50 cursor-pointer"
+                            style={{
+                              borderColor: 'var(--border-rule)',
+                              color: 'var(--accent)',
+                            }}
+                          >
+                            Effacer
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={updatingTopicMeta}
+                          onClick={() => setIsEditingEditorialFocus(false)}
+                          className="rounded-md border px-2.5 py-1 text-xs disabled:opacity-50 cursor-pointer"
+                          style={{
+                            borderColor: 'var(--border-rule)',
+                            color: 'var(--ink-muted)',
+                          }}
+                        >
+                          Annuler
+                        </button>
+                      </div>
+                    </form>
+                  ) : topicDetail.editorial_focus ? (
+                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                      <span style={{ color: 'var(--ink-secondary)' }}>
+                        Consigne : « {topicDetail.editorial_focus} »
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditorialFocusValue(topicDetail.editorial_focus ?? '')
+                          setIsEditingEditorialFocus(true)
+                        }}
+                        className="underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
+                      >
+                        Modifier
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditorialFocusValue('')
+                        setIsEditingEditorialFocus(true)
+                      }}
+                      className="underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
+                    >
+                      + Consigne éditoriale
+                    </button>
+                  )}
                 </div>
               </div>
 

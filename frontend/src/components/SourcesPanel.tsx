@@ -746,6 +746,18 @@ export function SourcesPanel({
                           Privée
                         </span>
                       )}
+                      {src.shared_with_topics && src.shared_with_topics.length > 0 && (
+                        <span
+                          title={`Source également attachée à : ${src.shared_with_topics.join(', ')}`}
+                          className="max-w-[240px] truncate rounded px-1.5 py-0.5 text-[10px] font-medium"
+                          style={{
+                            backgroundColor: 'var(--bg-subtle)',
+                            color: 'var(--ink-secondary)',
+                          }}
+                        >
+                          Aussi dans : {src.shared_with_topics.join(', ')}
+                        </span>
+                      )}
                       {src.last_error && (
                         <span
                           title={errorTooltip}

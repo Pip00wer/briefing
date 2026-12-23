@@ -70,24 +70,30 @@ Feuille de route opérationnelle issue de l’audit V1 et des arbitrages produit
 
 **Objectif :** Transformer l’app en un journal quotidien autonome sur serveur 24/7 (0 € de coût IA), prêt au réveil et meilleur à la lecture.
 
-### PR 2.1 — Qualité éditoriale : mémoire inter-éditions & consignes par sujet
-- **Impact :** Très élevé sur le plaisir de lecture quotidien (fin des redites d’un jour sur l’autre, synthèse adaptée à chaque sujet).
+### PR 2.1 — Qualité éditoriale : mémoire inter-éditions, déduplication inter-sujets & consignes par sujet
+- **Impact :** Très élevé sur le plaisir de lecture quotidien (fin des redites d’un jour sur l’autre et des doublons entre rubriques généralistes/spécialisées, synthèse adaptée à chaque sujet).
 - **Effort estimé :** ~1 jour.
 - **Fichiers :**
   - [`backend/app/models.py`](../backend/app/models.py)
   - [`backend/app/database.py`](../backend/app/database.py)
   - [`backend/app/schemas.py`](../backend/app/schemas.py)
   - [`backend/app/services/summarizer.py`](../backend/app/services/summarizer.py)
+  - [`backend/app/services/discoverer.py`](../backend/app/services/discoverer.py)
   - [`backend/app/routers/topics.py`](../backend/app/routers/topics.py)
+  - [`backend/app/routers/themes.py`](../backend/app/routers/themes.py)
   - [`backend/app/routers/briefings.py`](../backend/app/routers/briefings.py)
-  - Frontend : réglages du sujet (dans le panneau dédié après PR 2.2 ou directement en V2.0).
+  - [`frontend/src/types/api.ts`](../frontend/src/types/api.ts)
+  - [`frontend/src/components/TopicWorkspace.tsx`](../frontend/src/components/TopicWorkspace.tsx)
+  - [`frontend/src/components/SourcesPanel.tsx`](../frontend/src/components/SourcesPanel.tsx)
 - **Actions :**
-  - [ ] Ajouter sur `Topic` deux colonnes optionnelles (migrations idempotentes dans `database.py`) :
+  - [x] Ajouter sur `Topic` deux colonnes optionnelles (migrations idempotentes dans `database.py`) :
     - `editorial_focus: str | None` (ex. « focus technique & business, ignorer les rumeurs », max 300 car.) ;
     - `language: Literal["fr", "en"] = "fr"`.
-  - [ ] Extraire les titres (et date) des cartes des `2` dernières éditions du sujet (`previous_headlines`, plafonné à ~10 titres) et les injecter dans le prompt utilisateur de `summarizer.py` avec consigne stricte : *« Sujets déjà couverts récemment : ne les reprends que s’il y a un développement factuel nouveau »*.
-  - [ ] Injecter `editorial_focus` et `language` dans `build_system_instruction()`.
-  - [ ] Tests unitaires prompt + API CRUD dans `test_summarizer_and_sse.py` et `test_topics.py`.
+  - [x] Extraire les titres (et date) des cartes des `2` dernières éditions du sujet (`previous_headlines`, plafonné à `10` titres) et les injecter dans le prompt utilisateur de `summarizer.py` avec consigne stricte : *« Sujets déjà couverts récemment : ne les reprends que s’il y a un développement factuel nouveau »*.
+  - [x] Déduplication sémantique inter-sujets (tout l’espace de travail) : extraire les titres récents des autres sujets sur les dernières `48 h` (`cross_topic_headlines`, plafonné à `20` titres, annotés `[Rubrique] Titre`) et les injecter dans le prompt avec consigne nuancée (privilégier d’autres sujets sauf angle spécialisé/distinct).
+  - [x] Injecter `editorial_focus` et `language` dans `build_system_instruction()` et exposer les réglages dans l’en-tête de `TopicWorkspace.tsx`.
+  - [x] Garde-fou sources partagées : exposer `shared_with_topics` sur `SourceRead` (routes privées uniquement), afficher un badge discret `Aussi dans : …` dans `SourcesPanel.tsx` et exclure les URLs déjà suivies dans l’espace de travail lors de la découverte IA.
+  - [x] Tests unitaires migration, prompt, SSE, découverte IA et API CRUD dans `test_health_and_db.py`, `test_summarizer_and_sse.py`, `test_source_discovery.py` et `test_topics.py`.
 
 ### PR 2.2 — Découpage ciblé de `TopicWorkspace.tsx` (préparation UI V2)
 - **Impact :** Réduit le risque de régression avant d’ajouter les contrôles de cadence, planification et consignes éditoriales.
