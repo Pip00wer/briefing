@@ -1502,3 +1502,216 @@ def test_sse_refresh_passes_known_urls_to_fetcher_and_persists_html_feed_error(
     assert src_row.last_error is not None
     assert "HTML" in src_row.last_error
     assert src_row.last_error_at is not None
+
+
+def test_build_system_instruction_supports_language_and_editorial_focus() -> None:
+    fr_default = summarizer.build_system_instruction(5)
+    assert "en français clair" in fr_default
+    assert "Consigne éditoriale spécifique" not in fr_default
+
+    fr_focused = summarizer.build_system_instruction(
+        3,
+        language="fr",
+        editorial_focus="  Ignorer   l'actu purement tech\net les rumeurs  ",
+    )
+    assert "Mode concis" in fr_focused
+    assert "7. Consigne éditoriale spécifique" in fr_focused
+    assert "Ignorer l'actu purement tech et les rumeurs" in fr_focused
+
+    en_focused = summarizer.build_system_instruction(
+        3,
+        language="en",
+        editorial_focus="Focus on benchmarks and open weights",
+    )
+    assert "factual English" in en_focused
+    assert "Concise mode" in en_focused
+    assert "7. Topic-specific editorial focus" in en_focused
+    assert "Focus on benchmarks and open weights" in en_focused
+
+
+def test_build_user_prompt_includes_previous_and_cross_topic_headlines_with_caps() -> None:
+    item = _sample_item(url="https://example.com/news/fresh")
+    prev = [
+        summarizer.PreviousHeadline(
+            title=f"Ancienne actu {idx}",
+            published_at=datetime(2026, 12, 22, 8, 0, tzinfo=UTC),
+        )
+        for idx in range(15)
+    ]
+    cross = [
+        summarizer.CrossTopicHeadline(
+            topic_name="Tech & IA",
+            title=f"News tech {idx}",
+            published_at=datetime(2026, 12, 23, 7, 0, tzinfo=UTC),
+        )
+        for idx in range(25)
+    ]
+
+    prompt_fr = summarizer.build_user_prompt(
+        "Généraliste",
+        [item],
+        previous_headlines=prev,
+        cross_topic_headlines=cross,
+        language="fr",
+    )
+    assert "Sujets déjà couverts récemment dans cette rubrique" in prompt_fr
+    assert "- [2026-12-22] Ancienne actu 0" in prompt_fr
+    assert "Ancienne actu 9" in prompt_fr
+    assert "Ancienne actu 10" not in prompt_fr
+
+    assert "Sujets déjà couverts ces dernières 48 h dans d'autres rubriques" in prompt_fr
+    assert "- [Tech & IA] News tech 0" in prompt_fr
+    assert "News tech 19" in prompt_fr
+    assert "News tech 20" not in prompt_fr
+
+    # Final JSON block stays intact for backwards compatibility
+    parsed_sources = json.loads(prompt_fr.split("Sources :\n", 1)[1])
+    assert len(parsed_sources) == 1
+    assert parsed_sources[0]["url"] == item.url
+
+    prompt_en = summarizer.build_user_prompt(
+        "Global News",
+        [item],
+        previous_headlines=prev[:1],
+        cross_topic_headlines=cross[:1],
+        language="en",
+    )
+    assert "Stories recently covered in this topic" in prompt_en
+    assert "Stories already covered over the last 48 hours in other topics" in prompt_en
+
+
+def test_sse_refresh_passes_editorial_context_and_cross_topic_memory_to_summarizer(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(UTC)
+
+    general = client.post(
+        "/api/topics",
+        json={
+            "name": "Généraliste",
+            "editorial_focus": "Actualité générale, ignorer la tech pure",
+            "language": "en",
+        },
+    ).json()
+    tech = client.post("/api/topics", json={"name": "Tech & IA"}).json()
+    stale_topic = client.post("/api/topics", json={"name": "Ancienne rubrique"}).json()
+
+    client.post(
+        f"/api/topics/{general['id']}/sources",
+        json={"url": "https://example.com/general.xml"},
+    )
+
+    def _make_cards_json(title: str, url: str) -> str:
+        return json.dumps(
+            [
+                BriefingCard(
+                    title=title,
+                    bullets=["Point 1", "Point 2"],
+                    deep_dive="Détail.",
+                    sources=[
+                        SourceRef(
+                            title="Source",
+                            url=url,
+                            is_paywalled=False,
+                            type="rss",
+                        )
+                    ],
+                    has_paywall=False,
+                ).model_dump(mode="json")
+            ]
+        )
+
+    # 3 previous editions on current topic: only the 2 newest should enter previous_headlines
+    db_session.add_all(
+        [
+            Briefing(
+                topic_id=general["id"],
+                overview="Oldest",
+                cards_json=_make_cards_json("Très vieille édition", "https://example.com/old-3"),
+                reading_time_min=1,
+                created_at=now - timedelta(days=3),
+            ),
+            Briefing(
+                topic_id=general["id"],
+                overview="Second newest",
+                cards_json=_make_cards_json("Édition J-2", "https://example.com/old-2"),
+                reading_time_min=1,
+                created_at=now - timedelta(days=2),
+            ),
+            Briefing(
+                topic_id=general["id"],
+                overview="Newest",
+                cards_json=_make_cards_json("Édition d'hier", "https://example.com/old-1"),
+                reading_time_min=1,
+                created_at=now - timedelta(hours=12),
+            ),
+            # Fresh cross-topic briefing (< 48 h) -> must be included
+            Briefing(
+                topic_id=tech["id"],
+                overview="Tech",
+                cards_json=_make_cards_json(
+                    "Nouveau modèle IA open-source",
+                    "https://tech.example.com/ai-model",
+                ),
+                reading_time_min=2,
+                created_at=now - timedelta(hours=6),
+            ),
+            # Stale cross-topic briefing (> 48 h) -> must be excluded
+            Briefing(
+                topic_id=stale_topic["id"],
+                overview="Stale",
+                cards_json=_make_cards_json(
+                    "Ancienne nouvelle expirée",
+                    "https://stale.example.com/expired",
+                ),
+                reading_time_min=1,
+                created_at=now - timedelta(hours=72),
+            ),
+        ]
+    )
+    db_session.commit()
+
+    fresh_item = _sample_item(
+        url="https://example.com/news/today",
+        title="Réforme budgétaire",
+    )
+
+    async def _fake_fetch(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="ok",
+            items=[fresh_item],
+        )
+
+    captured_kwargs: dict[str, Any] = {}
+
+    async def _fake_summarize(
+        topic_name: str,
+        items: Any,
+        **kwargs: Any,
+    ) -> BriefingOutput:
+        captured_kwargs["topic_name"] = topic_name
+        captured_kwargs.update(kwargs)
+        return BriefingOutput.model_validate_json(_sample_output_json(url=fresh_item.url))
+
+    monkeypatch.setattr(fetcher, "fetch_source", _fake_fetch)
+    monkeypatch.setattr(summarizer, "summarize_items", _fake_summarize)
+
+    resp = client.post(f"/api/topics/{general['id']}/briefing/refresh")
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    assert events[-1][0] == "done"
+    assert events[-1][1]["skipped"] is False
+
+    assert captured_kwargs["editorial_focus"] == "Actualité générale, ignorer la tech pure"
+    assert captured_kwargs["language"] == "en"
+    assert [h.title for h in captured_kwargs["previous_headlines"]] == [
+        "Édition d'hier",
+        "Édition J-2",
+    ]
+    assert [
+        (h.topic_name, h.title) for h in captured_kwargs["cross_topic_headlines"]
+    ] == [("Tech & IA", "Nouveau modèle IA open-source")]

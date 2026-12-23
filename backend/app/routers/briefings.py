@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
 import httpx
@@ -22,8 +23,8 @@ from app.routers.topics import (
     MAX_SLUG_COMMIT_RETRIES,
     generate_unique_slug,
     get_topic_refresh_lock,
+    get_topic_sources,
     next_topic_position,
-    to_source_read,
     to_topic_detail_read,
     topic_refresh_locks,
 )
@@ -46,6 +47,7 @@ _CARDS_ADAPTER = TypeAdapter(list[BriefingCard])
 _URLS_ADAPTER = TypeAdapter(list[str])
 DEFAULT_KNOWN_URLS_EDITIONS = 10
 MAX_BRIEFINGS_PER_TOPIC = 30
+CROSS_TOPIC_QUERY_LIMIT = 30
 _topic_refresh_locks = topic_refresh_locks
 _get_topic_refresh_lock = get_topic_refresh_lock
 
@@ -161,6 +163,89 @@ def _extract_known_urls(briefings: Sequence[Briefing]) -> set[str]:
                 if normalized:
                     known.add(normalized)
     return known
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _extract_previous_headlines(
+    briefings: Sequence[Briefing],
+    *,
+    max_editions: int = summarizer.PREVIOUS_EDITIONS_MEMORY_COUNT,
+    limit: int = summarizer.MAX_PREVIOUS_HEADLINES,
+) -> list[summarizer.PreviousHeadline]:
+    """Extract deduplicated card headlines from the latest ``max_editions`` briefings."""
+    headlines: list[summarizer.PreviousHeadline] = []
+    seen_titles: set[str] = set()
+    for row in briefings[:max_editions]:
+        try:
+            cards = _CARDS_ADAPTER.validate_json(row.cards_json)
+        except Exception:
+            cards = []
+        for card in cards:
+            cleaned = " ".join(card.title.split()).strip()
+            key = cleaned.lower()
+            if not cleaned or key in seen_titles:
+                continue
+            seen_titles.add(key)
+            headlines.append(
+                summarizer.PreviousHeadline(title=cleaned, published_at=row.created_at)
+            )
+            if len(headlines) >= limit:
+                return headlines
+    return headlines
+
+
+def _get_cross_topic_headlines(
+    session: Session,
+    *,
+    exclude_topic_id: int,
+    window: timedelta = summarizer.CROSS_TOPIC_DEDUP_WINDOW,
+    limit: int = summarizer.MAX_CROSS_TOPIC_HEADLINES,
+    now: datetime | None = None,
+) -> list[summarizer.CrossTopicHeadline]:
+    """Load recent card headlines from all *other* topics within ``window``."""
+    reference_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    cutoff = reference_now - window
+    rows = session.exec(
+        select(Briefing, Topic.name)
+        .join(Topic, Topic.id == Briefing.topic_id)
+        .where(Briefing.topic_id != exclude_topic_id)
+        .order_by(Briefing.created_at.desc(), Briefing.id.desc())
+        .limit(CROSS_TOPIC_QUERY_LIMIT)
+    ).all()
+
+    headlines: list[summarizer.CrossTopicHeadline] = []
+    seen: set[tuple[str, str]] = set()
+    for briefing, other_topic_name in rows:
+        if _ensure_utc(briefing.created_at) < cutoff:
+            continue
+        try:
+            cards = _CARDS_ADAPTER.validate_json(briefing.cards_json)
+        except Exception:
+            cards = []
+        clean_topic = " ".join(other_topic_name.split()).strip()
+        for card in cards:
+            clean_title = " ".join(card.title.split()).strip()
+            if not clean_topic or not clean_title:
+                continue
+            dedup_key = (clean_topic.lower(), clean_title.lower())
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            headlines.append(
+                summarizer.CrossTopicHeadline(
+                    topic_name=clean_topic,
+                    title=clean_title,
+                    published_at=briefing.created_at,
+                )
+            )
+            if len(headlines) >= limit:
+                return headlines
+    return headlines
 
 
 def _apply_source_updates(
@@ -321,6 +406,8 @@ async def refresh_topic_briefing(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Topic not found")
         topic_name = topic.name
         topic_max_cards = topic.max_cards
+        topic_editorial_focus = topic.editorial_focus
+        topic_language = topic.language
 
         source_rows = session.exec(
             select(Source, TopicSource)
@@ -342,6 +429,8 @@ async def refresh_topic_briefing(
         latest_row = recent_rows[0] if recent_rows else None
         latest_briefing = _serialize_briefing(latest_row) if latest_row is not None else None
         known_urls = _extract_known_urls(recent_rows)
+        previous_headlines = _extract_previous_headlines(recent_rows)
+        cross_topic_headlines = _get_cross_topic_headlines(session, exclude_topic_id=topic_id)
         model_selection = ai_models.get_effective_model_selection(session)
 
     latest_payload = latest_briefing.model_dump(mode="json") if latest_briefing else None
@@ -485,6 +574,10 @@ async def refresh_topic_briefing(
                     model=model_selection.primary_model,
                     fallback_model=model_selection.fallback_model,
                     max_cards=topic_max_cards,
+                    language=topic_language,  # type: ignore[arg-type]
+                    editorial_focus=topic_editorial_focus,
+                    previous_headlines=previous_headlines,
+                    cross_topic_headlines=cross_topic_headlines,
                     on_attempt=attempts.append,
                 )
             except summarizer.SummarizerError as exc:
@@ -753,6 +846,7 @@ def clone_public_topic(
             theme_id=None,
             position=next_topic_position(session, None),
             max_cards=source_topic.max_cards,
+            language=source_topic.language,
         )
         session.add(cloned_topic)
         try:
@@ -769,7 +863,7 @@ def clone_public_topic(
             session.refresh(cloned_topic)
             return to_topic_detail_read(
                 cloned_topic,
-                sources=[to_source_read(src, is_private=False) for src in public_sources],
+                sources=get_topic_sources(session, cloned_topic.id),  # type: ignore[arg-type]
             )
         except IntegrityError:
             session.rollback()

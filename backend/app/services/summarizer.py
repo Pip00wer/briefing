@@ -19,9 +19,11 @@ from pydantic import ValidationError
 from app.config import get_settings
 from app.schemas import (
     MAX_BRIEFING_CARDS,
+    MAX_EDITORIAL_FOCUS_LENGTH,
     BriefingCard,
     BriefingOutput,
     SourceRef,
+    TopicLanguage,
     build_briefing_output_model,
 )
 from app.services.fetcher import MAX_ITEM_CHARS, FetchedItem, FetchResult, truncate_text
@@ -29,10 +31,31 @@ from app.utils import normalize_article_url
 
 MAX_OUTPUT_RETRIES = 1
 MAX_PROMPT_ITEMS = 25
+PREVIOUS_EDITIONS_MEMORY_COUNT = 2
+MAX_PREVIOUS_HEADLINES = 10
+CROSS_TOPIC_DEDUP_WINDOW = timedelta(hours=48)
+MAX_CROSS_TOPIC_HEADLINES = 20
 TRANSIENT_RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0)
 RATE_LIMIT_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0)
 MAX_RATE_LIMIT_RETRY_DELAY_SECONDS = 15.0
 UNSET: Any = object()
+
+
+@dataclass(frozen=True)
+class PreviousHeadline:
+    """Card title from a recent edition of the same topic."""
+
+    title: str
+    published_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class CrossTopicHeadline:
+    """Card title recently published in another topic of the workspace."""
+
+    topic_name: str
+    title: str
+    published_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -105,7 +128,7 @@ _RETRY_DELAY_PATTERN = re.compile(
 _GEMINI_3_PLUS_RE = re.compile(r"^gemini-(?:[3-9]|\d{2,})(?:[.\-]|$)")
 _GEMINI_NO_THINKING_RE = re.compile(r"^gemini-(?:1\.|2\.0)(?:[.\-]|$)")
 
-_SYSTEM_INSTRUCTION_TEMPLATE = """\
+_SYSTEM_INSTRUCTION_TEMPLATE_FR = """\
 Tu es rédacteur en chef d'un journal personnel éphémère lisible en 3 minutes.
 Ta mission est de synthétiser des extraits de sources publiques en français clair, \
 concis et factuel, même si les sources originales sont en anglais.
@@ -128,12 +151,43 @@ breaking changes).
 5. Respect des paywalls (`is_paywalled: true`, badge 🔒) : traite le titre et le \
 chapô RSS comme un simple signal à croiser avec les sources ouvertes du même sujet. \
 Ne jamais inventer ni extrapoler le contenu derrière le paywall.
-6. Estimation : renseigne `overview` (1 à 2 phrases) et `reading_time_min` (1 à 3).
+6. Estimation : renseigne `overview` (1 à 2 phrases) et `reading_time_min` (1 à 3).{editorial_rule}
 """
 
-_CONCISE_FOCUS_RULE = (
+_SYSTEM_INSTRUCTION_TEMPLATE_EN = """\
+You are the editor-in-chief of an ephemeral personal briefing designed to be read in 3 minutes.
+Your mission is to synthesize excerpts from public sources into clear, concise, factual English, \
+even when the original sources are in another language.
+
+Strict editorial rules:
+1. Multi-source fusion: merge all excerpts covering the same story into a single card \
+instead of listing one article per card (1 to {max_cards} cards maximum).{focus_rule}
+2. Structure of each card:
+   - `title`: crisp, factual newspaper-style headline.
+   - `bullets`: 2 to 3 short, informative bullet points for rapid scanning.
+   - `deep_dive`: concise deeper context shown only when clicking "+".
+   - `sources`: list of sources actually used with their exact official `url`, `title`, \
+`type`, and `is_paywalled` boolean.
+   - `has_paywall`: `true` if at least one source on the card has `is_paywalled: true`.
+3. Strict factual fidelity: never invent a URL, figure, or fact absent from the provided \
+excerpts. Always preserve official URLs verbatim.
+4. GitHub releases (`type: "github_release"`): translate technical changelogs into human \
+summaries focused on concrete user impact (new features, major fixes, breaking changes).
+5. Respect paywalls (`is_paywalled: true`, 🔒 badge): treat the RSS title and snippet strictly \
+as a signal to cross-check with open sources on the same topic. Never invent or extrapolate \
+content behind a paywall.
+6. Estimates: populate `overview` (1 to 2 sentences) and `reading_time_min` (1 to 3).\
+{editorial_rule}
+"""
+
+_CONCISE_FOCUS_RULE_FR = (
     "\n   Mode concis : ne retiens que les {max_cards} faits les plus importants "
     "et ignore les sujets secondaires."
+)
+
+_CONCISE_FOCUS_RULE_EN = (
+    "\n   Concise mode: keep only the {max_cards} most important stories "
+    "and drop secondary items."
 )
 
 
@@ -144,15 +198,64 @@ def resolve_max_cards(max_cards: int | None) -> int:
     return max(1, min(MAX_BRIEFING_CARDS, int(max_cards)))
 
 
-def build_system_instruction(max_cards: int = MAX_BRIEFING_CARDS) -> str:
-    """Render the editorial system prompt for a given maximum number of cards."""
+def _normalize_language(language: str | None) -> TopicLanguage:
+    if language is not None and language.strip().lower() == "en":
+        return "en"
+    return "fr"
+
+
+def _clean_editorial_focus(editorial_focus: str | None) -> str | None:
+    if editorial_focus is None:
+        return None
+    cleaned = " ".join(editorial_focus.split())[:MAX_EDITORIAL_FOCUS_LENGTH].strip()
+    return cleaned or None
+
+
+def build_system_instruction(
+    max_cards: int = MAX_BRIEFING_CARDS,
+    *,
+    language: TopicLanguage = "fr",
+    editorial_focus: str | None = None,
+) -> str:
+    """Render the editorial system prompt for a card cap, language, and optional focus."""
     resolved = resolve_max_cards(max_cards)
+    resolved_lang = _normalize_language(language)
+    cleaned_focus = _clean_editorial_focus(editorial_focus)
+
+    if resolved_lang == "en":
+        focus_rule = (
+            _CONCISE_FOCUS_RULE_EN.format(max_cards=resolved)
+            if resolved < MAX_BRIEFING_CARDS
+            else ""
+        )
+        editorial_rule = (
+            f"\n7. Topic-specific editorial focus (prioritize this to filter and frame stories): "
+            f"{cleaned_focus}"
+            if cleaned_focus
+            else ""
+        )
+        return _SYSTEM_INSTRUCTION_TEMPLATE_EN.format(
+            max_cards=resolved,
+            focus_rule=focus_rule,
+            editorial_rule=editorial_rule,
+        )
+
     focus_rule = (
-        _CONCISE_FOCUS_RULE.format(max_cards=resolved)
+        _CONCISE_FOCUS_RULE_FR.format(max_cards=resolved)
         if resolved < MAX_BRIEFING_CARDS
         else ""
     )
-    return _SYSTEM_INSTRUCTION_TEMPLATE.format(max_cards=resolved, focus_rule=focus_rule)
+    editorial_rule = (
+        f"\n7. Consigne éditoriale spécifique à ce sujet (prioritaire pour filtrer et cadrer "
+        f"l'angle) : {cleaned_focus}"
+        if cleaned_focus
+        else ""
+    )
+    return _SYSTEM_INSTRUCTION_TEMPLATE_FR.format(
+        max_cards=resolved,
+        focus_rule=focus_rule,
+        editorial_rule=editorial_rule,
+    )
 
 
 SYSTEM_INSTRUCTION = build_system_instruction(MAX_BRIEFING_CARDS)
@@ -575,8 +678,81 @@ def collect_new_items(
     return _sort_items_by_freshness(selected)
 
 
-def build_user_prompt(topic_name: str, items: Sequence[FetchedItem]) -> str:
-    """Build the structured JSON user prompt with defensive truncation and paywall mapping."""
+def _format_previous_headlines_block(
+    previous_headlines: Sequence[PreviousHeadline],
+    *,
+    language: TopicLanguage,
+) -> str:
+    lines: list[str] = []
+    for entry in previous_headlines:
+        title = " ".join(entry.title.split()).strip()
+        if not title:
+            continue
+        if entry.published_at is not None:
+            date_label = _ensure_utc(entry.published_at).strftime("%Y-%m-%d")
+            lines.append(f"- [{date_label}] {title}")
+        else:
+            lines.append(f"- {title}")
+        if len(lines) >= MAX_PREVIOUS_HEADLINES:
+            break
+    if not lines:
+        return ""
+    if language == "en":
+        header = (
+            "Stories recently covered in this topic — do not repeat them unless there is "
+            "a significant new factual development:"
+        )
+    else:
+        header = (
+            "Sujets déjà couverts récemment dans cette rubrique — ne les reprends que s'il "
+            "y a un développement factuel nouveau :"
+        )
+    return f"{header}\n" + "\n".join(lines) + "\n\n"
+
+
+def _format_cross_topic_headlines_block(
+    cross_topic_headlines: Sequence[CrossTopicHeadline],
+    *,
+    language: TopicLanguage,
+) -> str:
+    lines: list[str] = []
+    for entry in cross_topic_headlines:
+        title = " ".join(entry.title.split()).strip()
+        other_topic = " ".join(entry.topic_name.split()).strip()
+        if not title or not other_topic:
+            continue
+        lines.append(f"- [{other_topic}] {title}")
+        if len(lines) >= MAX_CROSS_TOPIC_HEADLINES:
+            break
+    if not lines:
+        return ""
+    if language == "en":
+        header = (
+            "Stories already covered over the last 48 hours in other topics — avoid creating "
+            "a redundant card on the same event (prioritize other stories from the provided "
+            "excerpts), unless this topic is more specialized and brings a distinct angle, "
+            "or there is no other relevant news:"
+        )
+    else:
+        header = (
+            "Sujets déjà couverts ces dernières 48 h dans d'autres rubriques — évite de créer "
+            "une carte redondante sur le même événement (privilégie d'autres sujets parmi les "
+            "extraits fournis), sauf si cette rubrique est plus spécialisée sur le sujet et "
+            "apporte un angle distinct, ou s'il n'y a aucune autre actualité pertinente :"
+        )
+    return f"{header}\n" + "\n".join(lines) + "\n\n"
+
+
+def build_user_prompt(
+    topic_name: str,
+    items: Sequence[FetchedItem],
+    *,
+    previous_headlines: Sequence[PreviousHeadline] = (),
+    cross_topic_headlines: Sequence[CrossTopicHeadline] = (),
+    language: TopicLanguage = "fr",
+) -> str:
+    """Build the structured JSON user prompt with defensive truncation and editorial memory."""
+    resolved_lang = _normalize_language(language)
     payload = [
         {
             "title": item.title,
@@ -588,10 +764,28 @@ def build_user_prompt(topic_name: str, items: Sequence[FetchedItem]) -> str:
         }
         for item in items
     ]
+    previous_block = _format_previous_headlines_block(
+        previous_headlines, language=resolved_lang
+    )
+    cross_topic_block = _format_cross_topic_headlines_block(
+        cross_topic_headlines, language=resolved_lang
+    )
+    if resolved_lang == "en":
+        intro = (
+            f"Briefing topic: {topic_name}\n"
+            f"Number of excerpts provided: {len(payload)}\n"
+            "Produce a structured briefing in English strictly matching the requested schema.\n\n"
+        )
+    else:
+        intro = (
+            f"Sujet de veille : {topic_name}\n"
+            f"Nombre d'extraits fournis : {len(payload)}\n"
+            "Produis un briefing structuré respectant strictement le schéma demandé.\n\n"
+        )
     return (
-        f"Sujet de veille : {topic_name}\n"
-        f"Nombre d'extraits fournis : {len(payload)}\n"
-        "Produis un briefing structuré respectant strictement le schéma demandé.\n\n"
+        f"{intro}"
+        f"{previous_block}"
+        f"{cross_topic_block}"
         f"Sources :\n{json.dumps(payload, ensure_ascii=False, indent=2)}"
     )
 
@@ -682,6 +876,10 @@ async def summarize_items(
     max_retries: int = MAX_OUTPUT_RETRIES,
     max_items: int | None = MAX_PROMPT_ITEMS,
     max_cards: int = MAX_BRIEFING_CARDS,
+    language: TopicLanguage = "fr",
+    editorial_focus: str | None = None,
+    previous_headlines: Sequence[PreviousHeadline] = (),
+    cross_topic_headlines: Sequence[CrossTopicHeadline] = (),
     on_attempt: Callable[[GeminiAttemptLog], None] | None = None,
 ) -> BriefingOutput | None:
     """Synthesize FetchedItem entries into a validated BriefingOutput.
@@ -717,15 +915,26 @@ async def summarize_items(
 
     thinking_config = build_thinking_config(resolved_model, settings.gemini_thinking_budget)
     resolved_max_cards = resolve_max_cards(max_cards)
+    resolved_lang = _normalize_language(language)
     output_model = build_briefing_output_model(resolved_max_cards)
     config = types.GenerateContentConfig(
-        system_instruction=build_system_instruction(resolved_max_cards),
+        system_instruction=build_system_instruction(
+            resolved_max_cards,
+            language=resolved_lang,
+            editorial_focus=editorial_focus,
+        ),
         response_mime_type="application/json",
         response_schema=output_model,
         temperature=0.2,
         thinking_config=thinking_config,
     )
-    prompt = build_user_prompt(topic_name, effective_items)
+    prompt = build_user_prompt(
+        topic_name,
+        effective_items,
+        previous_headlines=previous_headlines,
+        cross_topic_headlines=cross_topic_headlines,
+        language=resolved_lang,
+    )
 
     attempts = max(1, 1 + max(0, max_retries))
     last_validation_error: str | None = None
