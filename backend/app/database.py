@@ -150,6 +150,8 @@ def init_db(target_engine: Engine | None = None) -> None:
             "theme_id": "INTEGER REFERENCES themes(id) ON DELETE SET NULL",
             "position": "INTEGER NOT NULL DEFAULT 0",
             "max_cards": "INTEGER NOT NULL DEFAULT 5",
+            "editorial_focus": "VARCHAR(300)",
+            "language": "VARCHAR(8) NOT NULL DEFAULT 'fr'",
         },
     )
     _ensure_sqlite_index(resolved_engine, "ix_topics_theme_id", "topics", "theme_id")

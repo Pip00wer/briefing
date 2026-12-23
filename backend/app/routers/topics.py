@@ -149,6 +149,8 @@ def to_topic_read(topic: Topic, *, source_count: int) -> TopicRead:
         theme_id=topic.theme_id,
         position=topic.position,
         max_cards=topic.max_cards,
+        editorial_focus=topic.editorial_focus,
+        language=topic.language,  # type: ignore[arg-type]
     )
 
 
@@ -159,11 +161,41 @@ def to_topic_detail_read(topic: Topic, *, sources: list[SourceRead]) -> TopicDet
     )
 
 
+def get_shared_topic_names_map(
+    session: Session,
+    source_ids: Sequence[int],
+) -> dict[int, list[tuple[int, str]]]:
+    """Return ``{source_id: [(topic_id, topic_name), ...]}`` in a single SQL query."""
+    unique_ids = list(dict.fromkeys(source_ids))
+    if not unique_ids:
+        return {}
+    rows = session.exec(
+        select(TopicSource.source_id, Topic.id, Topic.name)
+        .join(Topic, Topic.id == TopicSource.topic_id)
+        .where(TopicSource.source_id.in_(unique_ids))  # type: ignore[attr-defined]
+        .order_by(func.lower(Topic.name), Topic.id)
+    ).all()
+    grouped: dict[int, list[tuple[int, str]]] = {}
+    for sid, tid, name in rows:
+        if tid is not None:
+            grouped.setdefault(sid, []).append((tid, name))
+    return grouped
+
+
+def _other_topic_names(
+    shared_map: dict[int, list[tuple[int, str]]],
+    source_id: int,
+    current_topic_id: int,
+) -> list[str]:
+    return [name for tid, name in shared_map.get(source_id, []) if tid != current_topic_id]
+
+
 def to_source_read(
     source: Source,
     *,
     link: TopicSource | None = None,
     is_private: bool = False,
+    shared_with_topics: Sequence[str] = (),
 ) -> SourceRead:
     return SourceRead(
         id=source.id,  # type: ignore[arg-type]
@@ -176,6 +208,7 @@ def to_source_read(
         last_fetched_at=link.last_fetched_at if link is not None else None,
         last_error=source.last_error,
         last_error_at=source.last_error_at,
+        shared_with_topics=list(shared_with_topics),
     )
 
 
@@ -187,7 +220,16 @@ def _get_topic_sources(session: Session, topic_id: int) -> list[SourceRead]:
         .order_by(Source.id)
     )
     rows = session.exec(stmt).all()
-    return [to_source_read(source, link=link) for source, link in rows]
+    source_ids = [source.id for source, _ in rows if source.id is not None]
+    shared_map = get_shared_topic_names_map(session, source_ids)
+    return [
+        to_source_read(
+            source,
+            link=link,
+            shared_with_topics=_other_topic_names(shared_map, source.id, topic_id),  # type: ignore[arg-type]
+        )
+        for source, link in rows
+    ]
 
 
 def get_topic_sources(session: Session, topic_id: int) -> list[SourceRead]:
@@ -208,9 +250,18 @@ def get_topics_sources_map(
         .where(TopicSource.topic_id.in_(topic_ids))  # type: ignore[attr-defined]
         .order_by(Source.id)
     )
+    rows = session.exec(stmt).all()
+    source_ids = [source.id for _, source, _ in rows if source.id is not None]
+    shared_map = get_shared_topic_names_map(session, source_ids)
     grouped: dict[int, list[SourceRead]] = {tid: [] for tid in topic_ids}
-    for tid, source, link in session.exec(stmt).all():
-        grouped.setdefault(tid, []).append(to_source_read(source, link=link))
+    for tid, source, link in rows:
+        grouped.setdefault(tid, []).append(
+            to_source_read(
+                source,
+                link=link,
+                shared_with_topics=_other_topic_names(shared_map, source.id, tid),  # type: ignore[arg-type]
+            )
+        )
     return grouped
 
 
@@ -263,6 +314,8 @@ def create_topic(payload: TopicCreate, session: SessionDep) -> TopicRead:
             theme_id=payload.theme_id,
             position=next_topic_position(session, payload.theme_id),
             max_cards=max_cards,
+            editorial_focus=payload.editorial_focus,
+            language=payload.language,
         )
         session.add(topic)
         try:
@@ -339,6 +392,10 @@ def update_topic(
         topic.is_public = payload.is_public
     if payload.max_cards is not None:
         topic.max_cards = payload.max_cards
+    if "editorial_focus" in payload.model_fields_set:
+        topic.editorial_focus = payload.editorial_focus
+    if payload.language is not None:
+        topic.language = payload.language
     if "theme_id" in payload.model_fields_set and payload.theme_id != topic.theme_id:
         if payload.theme_id is not None:
             get_theme_or_404(session, payload.theme_id)
@@ -496,7 +553,12 @@ def _attach_source_url(
     session.commit()
     session.refresh(link)
 
-    return to_source_read(source, link=link)
+    shared_map = get_shared_topic_names_map(session, [source.id])  # type: ignore[list-item]
+    return to_source_read(
+        source,
+        link=link,
+        shared_with_topics=_other_topic_names(shared_map, source.id, topic_id),  # type: ignore[arg-type]
+    )
 
 
 @router.post(
@@ -571,7 +633,12 @@ def update_source(
     session.refresh(source)
     session.refresh(link)
 
-    return to_source_read(source, link=link)
+    shared_map = get_shared_topic_names_map(session, [source.id])  # type: ignore[list-item]
+    return to_source_read(
+        source,
+        link=link,
+        shared_with_topics=_other_topic_names(shared_map, source.id, topic_id),  # type: ignore[arg-type]
+    )
 
 
 @router.post(
@@ -590,11 +657,11 @@ async def discover_topic_sources(
     with Session(db_engine) as session:
         topic = _get_topic_or_404(session, topic_id)
         topic_name = topic.name
-        attached_urls = list(
+        workspace_urls = list(
             session.exec(
                 select(Source.url)
                 .join(TopicSource, TopicSource.source_id == Source.id)
-                .where(TopicSource.topic_id == topic_id)
+                .distinct()
             ).all()
         )
         model_selection = ai_models.get_effective_model_selection(session)
@@ -608,7 +675,7 @@ async def discover_topic_sources(
             topic_name=topic_name,
             lang=payload.lang,
             max_results=payload.max_results,
-            existing_urls=attached_urls,
+            existing_urls=workspace_urls,
             model=model_selection.primary_model,
             fallback_model=model_selection.fallback_model,
             on_attempt=attempts.append,

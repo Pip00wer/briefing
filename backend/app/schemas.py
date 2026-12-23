@@ -10,8 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
 from app.utils import KeywordLang, normalize_source_url
 
 SourceTypeLiteral = Literal["rss", "github_release"]
+TopicLanguage = Literal["fr", "en"]
 
 MAX_BRIEFING_CARDS = 5
+MAX_EDITORIAL_FOCUS_LENGTH = 300
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +204,7 @@ class SourceRead(BaseModel):
     last_fetched_at: datetime | None = None
     last_error: str | None = None
     last_error_at: datetime | None = None
+    shared_with_topics: list[str] = Field(default_factory=list)
 
 
 class PublicSourceRead(BaseModel):
@@ -226,6 +229,13 @@ def _strip_optional_name(value: str | None, label: str = "Topic") -> str | None:
     return _strip_required_name(value, label)
 
 
+def _normalize_editorial_focus(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = " ".join(value.split())
+    return cleaned or None
+
+
 class TopicCreate(BaseModel):
     """Payload to create a new topic (standalone, or as a subtopic of a theme)."""
 
@@ -233,11 +243,18 @@ class TopicCreate(BaseModel):
     is_public: bool = False
     theme_id: int | None = None
     max_cards: int | None = Field(default=None, ge=1, le=MAX_BRIEFING_CARDS)
+    editorial_focus: str | None = Field(default=None, max_length=MAX_EDITORIAL_FOCUS_LENGTH)
+    language: TopicLanguage = "fr"
 
     @field_validator("name")
     @classmethod
     def strip_name(cls, value: str) -> str:
         return _strip_required_name(value)
+
+    @field_validator("editorial_focus")
+    @classmethod
+    def clean_editorial_focus(cls, value: str | None) -> str | None:
+        return _normalize_editorial_focus(value)
 
 
 class TopicCloneRequest(BaseModel):
@@ -254,19 +271,27 @@ class TopicCloneRequest(BaseModel):
 class TopicUpdate(BaseModel):
     """Payload to update an existing topic.
 
-    ``theme_id`` is only applied when explicitly present in the payload, so
-    ``{"theme_id": null}`` detaches the topic from its theme.
+    ``theme_id`` and ``editorial_focus`` are only applied when explicitly present in
+    the payload, so ``{"theme_id": null}`` detaches the topic from its theme and
+    ``{"editorial_focus": null}`` (or blank) clears the editorial focus.
     """
 
     name: str | None = Field(default=None, min_length=1, max_length=120)
     is_public: bool | None = None
     theme_id: int | None = None
     max_cards: int | None = Field(default=None, ge=1, le=MAX_BRIEFING_CARDS)
+    editorial_focus: str | None = Field(default=None, max_length=MAX_EDITORIAL_FOCUS_LENGTH)
+    language: TopicLanguage | None = None
 
     @field_validator("name")
     @classmethod
     def strip_name(cls, value: str | None) -> str | None:
         return _strip_optional_name(value)
+
+    @field_validator("editorial_focus")
+    @classmethod
+    def clean_editorial_focus(cls, value: str | None) -> str | None:
+        return _normalize_editorial_focus(value)
 
 
 class TopicRead(BaseModel):
@@ -281,6 +306,8 @@ class TopicRead(BaseModel):
     theme_id: int | None = None
     position: int = 0
     max_cards: int = MAX_BRIEFING_CARDS
+    editorial_focus: str | None = None
+    language: TopicLanguage = "fr"
 
 
 class TopicDetailRead(TopicRead):

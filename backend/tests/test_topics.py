@@ -370,3 +370,115 @@ def test_orphan_sources_are_purged_on_detach_and_topic_delete(
     db_session.expire_all()
     assert db_session.get(Source, shared["id"]) is None
     assert db_session.exec(select(Source)).all() == []
+
+
+def test_topic_editorial_focus_and_language_crud(client: TestClient) -> None:
+    default_topic = client.post("/api/topics", json={"name": "Actu"}).json()
+    assert default_topic["editorial_focus"] is None
+    assert default_topic["language"] == "fr"
+
+    custom_resp = client.post(
+        "/api/topics",
+        json={
+            "name": "AI Research",
+            "editorial_focus": "  Focus   technique & business,\nignorer les rumeurs  ",
+            "language": "en",
+        },
+    )
+    assert custom_resp.status_code == 201
+    custom = custom_resp.json()
+    assert custom["editorial_focus"] == "Focus technique & business, ignorer les rumeurs"
+    assert custom["language"] == "en"
+
+    # PATCH language alone preserves editorial_focus
+    patched_lang = client.patch(f"/api/topics/{custom['id']}", json={"language": "fr"})
+    assert patched_lang.status_code == 200
+    assert patched_lang.json()["language"] == "fr"
+    assert patched_lang.json()["editorial_focus"] == (
+        "Focus technique & business, ignorer les rumeurs"
+    )
+
+    # PATCH editorial_focus with null clears it; blank string also clears it
+    cleared = client.patch(f"/api/topics/{custom['id']}", json={"editorial_focus": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["editorial_focus"] is None
+
+    updated = client.patch(
+        f"/api/topics/{custom['id']}",
+        json={"editorial_focus": "Ignorer la tech grand public"},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["editorial_focus"] == "Ignorer la tech grand public"
+
+    blank_cleared = client.patch(f"/api/topics/{custom['id']}", json={"editorial_focus": "   "})
+    assert blank_cleared.status_code == 200
+    assert blank_cleared.json()["editorial_focus"] is None
+
+    # Invalid language or overlong editorial_focus -> 422
+    assert (
+        client.patch(f"/api/topics/{custom['id']}", json={"language": "de"}).status_code == 422
+    )
+    assert (
+        client.patch(
+            f"/api/topics/{custom['id']}",
+            json={"editorial_focus": "x" * 301},
+        ).status_code
+        == 422
+    )
+
+
+def test_shared_with_topics_metadata_and_public_privacy(client: TestClient) -> None:
+    theme = client.post("/api/themes", json={"name": "Presse"}).json()
+    t1 = client.post(
+        "/api/topics",
+        json={
+            "name": "Généraliste",
+            "is_public": True,
+            "editorial_focus": "Consigne privée",
+        },
+    ).json()
+    t2 = client.post(
+        "/api/topics",
+        json={"name": "Tech & IA", "theme_id": theme["id"]},
+    ).json()
+
+    s1 = client.post(
+        f"/api/topics/{t1['id']}/sources",
+        json={"url": "https://example.com/shared-feed.xml", "title": "Le Monde"},
+    )
+    assert s1.status_code == 201
+    assert s1.json()["shared_with_topics"] == []
+
+    # Attaching same URL to second topic immediately reports the first topic
+    s2 = client.post(
+        f"/api/topics/{t2['id']}/sources",
+        json={"url": "https://example.com/shared-feed.xml"},
+    )
+    assert s2.status_code == 201
+    assert s2.json()["shared_with_topics"] == ["Généraliste"]
+
+    # GET /topics/{id}, PATCH source, and GET /themes/{id} all expose shared_with_topics
+    t1_detail = client.get(f"/api/topics/{t1['id']}").json()
+    assert t1_detail["sources"][0]["shared_with_topics"] == ["Tech & IA"]
+
+    patched = client.patch(
+        f"/api/topics/{t1['id']}/sources/{s1.json()['id']}",
+        json={"title": "Le Monde RSS"},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["shared_with_topics"] == ["Tech & IA"]
+
+    theme_detail = client.get(f"/api/themes/{theme['id']}").json()
+    assert theme_detail["sections"][0]["topic"]["sources"][0]["shared_with_topics"] == [
+        "Généraliste"
+    ]
+
+    # Public endpoint must never expose shared_with_topics or editorial_focus
+    public_view = client.get(f"/api/public/{t1['slug']}").json()
+    assert "editorial_focus" not in public_view
+    assert "shared_with_topics" not in public_view["sources"][0]
+
+    # Detaching from t2 clears shared_with_topics on t1
+    assert client.delete(f"/api/topics/{t2['id']}/sources/{s2.json()['id']}").status_code == 204
+    t1_after = client.get(f"/api/topics/{t1['id']}").json()
+    assert t1_after["sources"][0]["shared_with_topics"] == []

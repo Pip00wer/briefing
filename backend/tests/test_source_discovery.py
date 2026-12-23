@@ -691,3 +691,40 @@ def test_discover_sources_probes_feeds_filters_broken_empty_and_recovers_title(
     assert dead_suggestions == []
     assert dead_notice is not None
     assert "flux RSS/Atom actif" in dead_notice
+
+
+def test_discover_topic_sources_excludes_urls_attached_to_other_topics(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    t1 = client.post("/api/topics", json={"name": "Tech"}).json()
+    t2 = client.post("/api/topics", json={"name": "Généraliste"}).json()
+
+    client.post(
+        f"/api/topics/{t1['id']}/sources",
+        json={"url": "https://example.com/already-in-tech.xml"},
+    )
+    client.post(
+        f"/api/topics/{t2['id']}/sources",
+        json={"url": "https://example.com/already-in-general.xml"},
+    )
+
+    captured_existing: list[set[str]] = []
+
+    async def _fake_discover(**kwargs: Any) -> tuple[list[Any], bool, str | None]:
+        captured_existing.append(set(kwargs.get("existing_urls") or ()))
+        return [], True, None
+
+    monkeypatch.setattr(discoverer, "discover_sources", _fake_discover)
+
+    resp = client.post(
+        f"/api/topics/{t2['id']}/sources/discover",
+        json={"query": "actualité tech", "lang": "fr"},
+    )
+    assert resp.status_code == 200
+    assert captured_existing == [
+        {
+            "https://example.com/already-in-tech.xml",
+            "https://example.com/already-in-general.xml",
+        }
+    ]

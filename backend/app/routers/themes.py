@@ -444,6 +444,7 @@ def clone_public_theme(
                     theme_id=cloned_theme.id,
                     position=index,
                     max_cards=topic.max_cards,
+                    language=topic.language,
                 )
                 session.add(cloned_topic)
                 session.flush()

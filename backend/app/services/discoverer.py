@@ -139,7 +139,7 @@ def _build_discovery_prompt(
     lang_label = "français (ou anglais si référence majeure)" if lang == "fr" else "anglais"
     excluded = sorted(existing_urls)[:20]
     excluded_block = (
-        "\nURLs déjà attachées au sujet à ne pas reproposer :\n"
+        "\nURLs déjà suivies à ne pas reproposer :\n"
         f"{json.dumps(excluded, ensure_ascii=False)}"
         if excluded
         else ""
