@@ -59,10 +59,10 @@ Feuille de route opérationnelle issue de l’audit V1 et des arbitrages produit
   - [`backend/tests/test_briefings_cache.py`](../backend/tests/test_briefings_cache.py)
   - [`backend/tests/test_topics.py`](../backend/tests/test_topics.py)
 - **Actions :**
-  - [ ] Déplacer l’état de cache conditionnel (`etag`, `last_modified`, `last_fetched_at`) par couple `(topic_id, source_id)` sur `TopicSource` (avec migration idempotente dans `init_db()`), tout en conservant `last_error` / `last_error_at` sur `Source`. *(Deux sujets partageant une URL ou un sujet cloné ne s’écrasent plus leurs `304`.)*
-  - [ ] Durcir `normalize_article_url()` dans `utils.py` (normalisation du slash final hors racine et préfixe `www.`) pour fiabiliser `known_urls` et `_reconcile_output()`.
-  - [ ] Appliquer une rétention automatique dans `_persist_briefing_and_sources()` (conserver les `30` derniers briefings par sujet).
-  - [ ] Purger les lignes `Source` orphelines (aucun `TopicSource` associé) lors de `detach_source()` et `delete_topic()`.
+  - [x] Déplacer l’état de cache conditionnel (`etag`, `last_modified`, `last_fetched_at`) par couple `(topic_id, source_id)` sur `TopicSource` (avec migration idempotente dans `init_db()`), tout en conservant `last_error` / `last_error_at` sur `Source`. *(Deux sujets partageant une URL ou un sujet cloné ne s’écrasent plus leurs `304`.)*
+  - [x] Durcir `normalize_article_url()` dans `utils.py` (normalisation du slash final hors racine et préfixe `www.`) pour fiabiliser `known_urls` et `_reconcile_output()`.
+  - [x] Appliquer une rétention automatique dans `_persist_briefing_and_sources()` (conserver les `30` derniers briefings par sujet).
+  - [x] Purger les lignes `Source` orphelines (aucun `TopicSource` associé) lors de `detach_source()` et `delete_topic()`.
 
 ---
 

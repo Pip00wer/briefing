@@ -11,7 +11,7 @@ import httpx
 from fastapi import APIRouter, Body, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import TypeAdapter
-from sqlalchemy import func, or_
+from sqlalchemy import delete, func, or_
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, SQLModel, select
@@ -45,6 +45,7 @@ router = APIRouter(tags=["briefings"])
 _CARDS_ADAPTER = TypeAdapter(list[BriefingCard])
 _URLS_ADAPTER = TypeAdapter(list[str])
 DEFAULT_KNOWN_URLS_EDITIONS = 10
+MAX_BRIEFINGS_PER_TOPIC = 30
 _topic_refresh_locks = topic_refresh_locks
 _get_topic_refresh_lock = get_topic_refresh_lock
 
@@ -218,6 +219,33 @@ def _persist_source_cache(
         session.commit()
 
 
+def _prune_old_briefings(
+    session: Session,
+    topic_id: int,
+    *,
+    keep: int = MAX_BRIEFINGS_PER_TOPIC,
+) -> int:
+    """Delete briefings beyond the newest ``keep`` editions for ``topic_id``."""
+    if keep < 1:
+        return 0
+    stale_ids = [
+        bid
+        for bid in session.exec(
+            select(Briefing.id)
+            .where(Briefing.topic_id == topic_id)
+            .order_by(Briefing.created_at.desc(), Briefing.id.desc())
+            .offset(keep)
+        ).all()
+        if bid is not None
+    ]
+    if not stale_ids:
+        return 0
+    session.exec(
+        delete(Briefing).where(Briefing.id.in_(stale_ids))  # type: ignore[attr-defined]
+    )
+    return len(stale_ids)
+
+
 def _persist_briefing_and_sources(
     db_engine: Engine,
     topic_id: int,
@@ -228,7 +256,8 @@ def _persist_briefing_and_sources(
 ) -> BriefingRead | None:
     """Open a short write session to save a new Briefing and update source cache headers.
 
-    Returns ``None`` if the target topic was deleted while synthesis was in flight.
+    Enforces per-topic retention (``MAX_BRIEFINGS_PER_TOPIC``). Returns ``None`` if the
+    target topic was deleted while synthesis was in flight.
     """
     cards_json = json.dumps(
         [card.model_dump(mode="json") for card in output.cards],
@@ -251,6 +280,8 @@ def _persist_briefing_and_sources(
             reading_time_min=output.reading_time_min,
         )
         session.add(row)
+        session.flush()
+        _prune_old_briefings(session, topic_id)
         session.commit()
         session.refresh(row)
         return _serialize_briefing(row)

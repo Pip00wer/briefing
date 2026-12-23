@@ -328,3 +328,45 @@ def test_patch_topic_source_updates_title_and_privacy_without_detaching(
         ).status_code
         == 404
     )
+
+
+def test_orphan_sources_are_purged_on_detach_and_topic_delete(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    t1 = client.post("/api/topics", json={"name": "Sujet 1"}).json()
+    t2 = client.post("/api/topics", json={"name": "Sujet 2"}).json()
+
+    exclusive_1 = client.post(
+        f"/api/topics/{t1['id']}/sources",
+        json={"url": "https://example.com/only-t1.xml"},
+    ).json()
+    exclusive_2 = client.post(
+        f"/api/topics/{t1['id']}/sources",
+        json={"url": "https://example.com/only-t1-delete.xml"},
+    ).json()
+    shared = client.post(
+        f"/api/topics/{t1['id']}/sources",
+        json={"url": "https://example.com/shared.xml"},
+    ).json()
+    client.post(
+        f"/api/topics/{t2['id']}/sources",
+        json={"url": "https://example.com/shared.xml"},
+    )
+
+    # 1. Detach exclusive source -> Source row is purged immediately
+    assert client.delete(f"/api/topics/{t1['id']}/sources/{exclusive_1['id']}").status_code == 204
+    db_session.expire_all()
+    assert db_session.get(Source, exclusive_1["id"]) is None
+
+    # 2. Delete topic 1 -> purges exclusive_2, keeps shared (still linked to topic 2)
+    assert client.delete(f"/api/topics/{t1['id']}").status_code == 204
+    db_session.expire_all()
+    assert db_session.get(Source, exclusive_2["id"]) is None
+    assert db_session.get(Source, shared["id"]) is not None
+
+    # 3. Detach shared from the last remaining topic -> Source row is now purged
+    assert client.delete(f"/api/topics/{t2['id']}/sources/{shared['id']}").status_code == 204
+    db_session.expire_all()
+    assert db_session.get(Source, shared["id"]) is None
+    assert db_session.exec(select(Source)).all() == []

@@ -419,7 +419,9 @@ def test_delete_theme_with_subtopics_cascades_but_keeps_shared_sources(
     sub = _create_topic(client, "Cinéma", theme_id=theme["id"])
     other = _create_topic(client, "Autre sujet")
     shared_url = "https://example.com/shared.xml"
+    exclusive_url = "https://example.com/cinema-only.xml"
     client.post(f"/api/topics/{sub['id']}/sources", json={"url": shared_url})
+    client.post(f"/api/topics/{sub['id']}/sources", json={"url": exclusive_url})
     client.post(f"/api/topics/{other['id']}/sources", json={"url": shared_url})
     _seed_briefing(db_session, sub["id"], overview="Édition cinéma")
 
@@ -429,7 +431,8 @@ def test_delete_theme_with_subtopics_cascades_but_keeps_shared_sources(
     assert client.get(f"/api/topics/{sub['id']}").status_code == 404
     assert db_session.exec(select(Briefing).where(Briefing.topic_id == sub["id"])).all() == []
     assert db_session.exec(select(Theme)).all() == []
-    assert len(db_session.exec(select(Source)).all()) == 1
+    remaining_sources = db_session.exec(select(Source)).all()
+    assert [src.url for src in remaining_sources] == [shared_url]
     links = db_session.exec(select(TopicSource)).all()
     assert [link.topic_id for link in links] == [other["id"]]
 

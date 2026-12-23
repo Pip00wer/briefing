@@ -44,9 +44,9 @@
 | --- | --- | --- |
 | `themes` | `id`, `name`, `slug` (unique), `is_public` (bool), `position`, `created_at` | Thème éditorial regroupant plusieurs sous-thèmes en édition composée (aucun appel LLM propre). |
 | `topics` | `id`, `name`, `slug` (unique), `is_public` (bool), `theme_id` (FK nullable `ON DELETE SET NULL`), `position`, `max_cards` (`1..5`), `created_at` | Sujet indépendant (`5` cartes par défaut) ou sous-thème (`3` cartes par défaut) ; accessible/clonable publiquement si `is_public = true` (et thème parent public le cas échéant). |
-| `sources` | `id`, `url` (unique), `type` (`rss` \| `github_release`), `title`, `etag`, `last_modified`, `last_fetched_at`, `last_error`, `last_error_at` | Cache HTTP partagé et santé entre sujets. |
-| `topic_sources` | `topic_id` (FK), `source_id` (FK), `is_private` (bool) | Liaison N-N sujet ↔ source (`is_private` masque le flux dans la playlist/clonage public). |
-| `briefings` | `id`, `topic_id` (FK), `overview`, `cards_json`, `seen_urls_json`, `reading_time_min`, `created_at` | Éditions stockées (la plus récente = édition en cours, les précédentes = historique). |
+| `sources` | `id`, `url` (unique), `type` (`rss` \| `github_release`), `title`, `last_error`, `last_error_at` | Identité partagée et état de santé global par URL (les sources orphelines sont purgées automatiquement). |
+| `topic_sources` | `topic_id` (FK), `source_id` (FK), `is_private` (bool), `etag`, `last_modified`, `last_fetched_at` | Liaison N-N sujet ↔ source (`is_private` masque le flux dans la playlist/clonage public) et cache HTTP conditionnel isolé par sujet. |
+| `briefings` | `id`, `topic_id` (FK), `overview`, `cards_json`, `seen_urls_json`, `reading_time_min`, `created_at` | Éditions stockées (la plus récente = édition en cours, rétention automatique des 30 dernières éditions par sujet). |
 
 ## 6. Architecture cible du backend
 

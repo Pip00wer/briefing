@@ -30,6 +30,7 @@ from app.routers.topics import (
     is_topic_refresh_locked,
     list_topics_with_counts,
     next_topic_position,
+    purge_orphan_sources,
     to_topic_detail_read,
     to_topic_read,
     topic_group_filter,
@@ -338,15 +339,30 @@ def delete_theme(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Une actualisation est déjà en cours pour un sous-thème de ce thème.",
             )
+        subtopic_ids = [topic.id for topic in subtopics if topic.id is not None]
+        attached_source_ids = (
+            list(
+                session.exec(
+                    select(TopicSource.source_id).where(
+                        TopicSource.topic_id.in_(subtopic_ids)  # type: ignore[attr-defined]
+                    )
+                ).all()
+            )
+            if subtopic_ids
+            else []
+        )
         for topic in subtopics:
             session.delete(topic)
+        session.delete(theme)
+        session.flush()
+        purge_orphan_sources(session, attached_source_ids)
     else:
         next_position = next_topic_position(session, None)
         for offset, topic in enumerate(subtopics):
             topic.theme_id = None
             topic.position = next_position + offset
             session.add(topic)
-    session.delete(theme)
+        session.delete(theme)
     session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

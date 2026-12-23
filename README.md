@@ -91,9 +91,9 @@ briefing/
 | --- | --- |
 | `themes` | Thème éditorial regroupant plusieurs sous-thèmes en édition composée (`slug` unique, `is_public`, `position`). |
 | `topics` | Sujet indépendant ou sous-thème (`theme_id`, `position`, `max_cards` `1..5`, `slug` unique, `is_public`). |
-| `sources` | Cache HTTP partagé entre sujets (`url` unique, `etag`, `last_modified`, `last_error`, `last_error_at`). |
-| `topic_sources` | Liaison N-N sujet ↔ source (`is_private` masque le flux dans la playlist/clonage public). |
-| `briefings` | Éditions stockées (la plus récente = édition courante). |
+| `sources` | Identité partagée par URL et état de santé (`url` unique, `last_error`, `last_error_at` ; purge automatique des orphelines). |
+| `topic_sources` | Liaison N-N sujet ↔ source (`is_private`, cache HTTP conditionnel `etag` / `last_modified` / `last_fetched_at` isolé par sujet). |
+| `briefings` | Éditions stockées (la plus récente = édition courante, rétention automatique des 30 dernières éditions par sujet). |
 
 ## Démarrage rapide (local)
 
@@ -219,12 +219,12 @@ Toutes les routes métier sont préfixées par `/api`.
 | `PUT` | `/api/topics/{id}/move` | Déplace atomiquement un sujet/sous-thème vers un thème (ou en indépendant) à une position donnée. |
 | `GET` | `/api/topics/{id}` | Détail d'un sujet et ses sources. |
 | `PATCH` | `/api/topics/{id}` | Renomme un sujet, bascule `is_public`, modifie `theme_id` ou `max_cards`. |
-| `DELETE` | `/api/topics/{id}` | Supprime un sujet (sources partagées conservées). |
+| `DELETE` | `/api/topics/{id}` | Supprime un sujet (conserve les sources encore partagées, purge les orphelines). |
 | `POST` | `/api/topics/{id}/sources` | Attache une source RSS/Atom ou GitHub. |
 | `POST` | `/api/topics/{id}/sources/keyword` | Crée et attache un flux Google News RSS à partir d'un mot-clé (`fr`/`en`). |
 | `PATCH` | `/api/topics/{id}/sources/{source_id}` | Modifie le titre et/ou `is_private` d'une source sans la détacher. |
 | `POST` | `/api/topics/{id}/sources/discover` | Découvre et valide des flux publics pertinents via Gemini + Grounding. |
-| `DELETE` | `/api/topics/{id}/sources/{source_id}` | Détache une source du sujet. |
+| `DELETE` | `/api/topics/{id}/sources/{source_id}` | Détache une source du sujet (et purge la source si elle n'est plus liée). |
 | `GET` | `/api/topics/{id}/briefing` | Dernière édition en cache (`204` si aucune). |
 | `POST` | `/api/topics/{id}/briefing/refresh` | Collecte + synthèse, flux **SSE**. |
 | `GET` | `/api/topics/{id}/briefings` | Historique paginé (`limit`, `offset`). |
