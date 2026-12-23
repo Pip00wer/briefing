@@ -848,3 +848,61 @@ def test_fetch_source_skips_known_urls_before_article_html_fetch() -> None:
         assert result.items[0].content == "Texte complet frais."
 
     asyncio.run(run())
+
+
+def test_fetch_source_canonical_skip_matches_www_and_trailing_slash_while_preserving_link() -> None:
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+    rss_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Flux www</title>
+    <item>
+      <title>Déjà vu avec www et slash</title>
+      <link>https://www.example.com/articles/seen/?utm_source=rss</link>
+      <pubDate>{format_datetime(now - timedelta(hours=1), usegmt=True)}</pubDate>
+      <description>Chapô.</description>
+    </item>
+    <item>
+      <title>Nouvel article www</title>
+      <link>https://www.example.com/articles/fresh/?fbclid=abc</link>
+      <pubDate>{format_datetime(now - timedelta(hours=2), usegmt=True)}</pubDate>
+      <description>Chapô.</description>
+    </item>
+  </channel>
+</rss>
+""".encode()
+
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if str(request.url).endswith("/rss.xml"):
+            return httpx.Response(200, content=rss_payload)
+        if str(request.url) == "https://www.example.com/articles/fresh/":
+            return httpx.Response(
+                200,
+                content=b"<html><body><article><p>Texte frais www.</p></article></body></html>",
+            )
+        raise AssertionError(f"Unexpected request URL: {request.url}")
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with patch.object(fetcher.trafilatura, "extract", return_value="Texte frais www."):
+                result = await fetch_source(
+                    "https://www.example.com/rss.xml",
+                    client=client,
+                    now=now,
+                    skip_urls={"https://example.com/articles/seen"},
+                    resolver=_public_dns,
+                )
+
+        assert result.status == "ok"
+        assert requested_urls == [
+            "https://www.example.com/rss.xml",
+            "https://www.example.com/articles/fresh/",
+        ]
+        assert [item.url for item in result.items] == [
+            "https://www.example.com/articles/fresh/"
+        ]
+
+    asyncio.run(run())

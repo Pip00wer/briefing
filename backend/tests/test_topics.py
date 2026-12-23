@@ -65,10 +65,36 @@ def test_normalize_source_url(raw_url: str, expected_url: str, expected_type: st
             "https://news.google.com/rss/articles/CBMiTestWrapper123?oc=5",
             "https://news.google.com/rss/articles/CBMiTestWrapper123?oc=5",
         ),
+        (
+            "https://WWW.Example.com/news/story/?utm_source=rss#top",
+            "https://example.com/news/story",
+        ),
+        (
+            "https://www.lemonde.fr/tech/article///",
+            "https://lemonde.fr/tech/article",
+        ),
+        (
+            "https://www.example.com/",
+            "https://example.com/",
+        ),
+        (
+            "https://www.com/path/",
+            "https://www.com/path",
+        ),
     ],
 )
 def test_normalize_article_url(raw_url: str, expected_url: str) -> None:
     assert normalize_article_url(raw_url) == expected_url
+
+
+def test_normalize_article_url_non_canonical_preserves_www_and_trailing_slash() -> None:
+    assert (
+        normalize_article_url(
+            "HTTPS://WWW.Example.com:443/news/story/?utm_source=rss&id=7#section",
+            canonical=False,
+        )
+        == "https://www.example.com/news/story/?id=7"
+    )
 
 
 def test_topics_crud_and_unique_slugs(client: TestClient) -> None:
@@ -302,3 +328,45 @@ def test_patch_topic_source_updates_title_and_privacy_without_detaching(
         ).status_code
         == 404
     )
+
+
+def test_orphan_sources_are_purged_on_detach_and_topic_delete(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    t1 = client.post("/api/topics", json={"name": "Sujet 1"}).json()
+    t2 = client.post("/api/topics", json={"name": "Sujet 2"}).json()
+
+    exclusive_1 = client.post(
+        f"/api/topics/{t1['id']}/sources",
+        json={"url": "https://example.com/only-t1.xml"},
+    ).json()
+    exclusive_2 = client.post(
+        f"/api/topics/{t1['id']}/sources",
+        json={"url": "https://example.com/only-t1-delete.xml"},
+    ).json()
+    shared = client.post(
+        f"/api/topics/{t1['id']}/sources",
+        json={"url": "https://example.com/shared.xml"},
+    ).json()
+    client.post(
+        f"/api/topics/{t2['id']}/sources",
+        json={"url": "https://example.com/shared.xml"},
+    )
+
+    # 1. Detach exclusive source -> Source row is purged immediately
+    assert client.delete(f"/api/topics/{t1['id']}/sources/{exclusive_1['id']}").status_code == 204
+    db_session.expire_all()
+    assert db_session.get(Source, exclusive_1["id"]) is None
+
+    # 2. Delete topic 1 -> purges exclusive_2, keeps shared (still linked to topic 2)
+    assert client.delete(f"/api/topics/{t1['id']}").status_code == 204
+    db_session.expire_all()
+    assert db_session.get(Source, exclusive_2["id"]) is None
+    assert db_session.get(Source, shared["id"]) is not None
+
+    # 3. Detach shared from the last remaining topic -> Source row is now purged
+    assert client.delete(f"/api/topics/{t2['id']}/sources/{shared['id']}").status_code == 204
+    db_session.expire_all()
+    assert db_session.get(Source, shared["id"]) is None
+    assert db_session.exec(select(Source)).all() == []

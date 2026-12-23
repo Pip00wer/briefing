@@ -260,3 +260,178 @@ def test_clone_public_topic_404_and_validation(client: TestClient) -> None:
         json={"name": "   "},
     )
     assert invalid.status_code == 422
+
+
+def test_shared_and_cloned_source_cache_headers_are_isolated_per_topic(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared_url = "https://shared.example.com/feed.xml"
+    topic_a = client.post("/api/topics", json={"name": "Sujet A", "is_public": True}).json()
+    topic_b = client.post("/api/topics", json={"name": "Sujet B"}).json()
+
+    src_a = client.post(f"/api/topics/{topic_a['id']}/sources", json={"url": shared_url}).json()
+    src_b = client.post(f"/api/topics/{topic_b['id']}/sources", json={"url": shared_url}).json()
+    assert src_a["id"] == src_b["id"]
+
+    cloned = client.post(f"/api/public/{topic_a['slug']}/clone").json()
+
+    seen_etags_by_call: list[str | None] = []
+    item = fetcher.FetchedItem(
+        url="https://shared.example.com/posts/1",
+        title="Article partagé",
+        content="Contenu complet.",
+        published_at=datetime.now(UTC) - timedelta(hours=1),
+        source_type="rss",
+        is_paywall=False,
+    )
+
+    async def _conditional_fetch(
+        target: fetcher.SourceTarget,
+        **_kwargs: object,
+    ) -> fetcher.FetchResult:
+        seen_etags_by_call.append(target.etag)
+        if target.etag == '"etag-shared-1"':
+            return fetcher.FetchResult(
+                source_url=target.url,
+                source_type="rss",
+                status="not_modified",
+                etag='"etag-shared-1"',
+            )
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="ok",
+            etag='"etag-shared-1"',
+            last_modified="Wed, 23 Dec 2026 08:00:00 GMT",
+            items=[item],
+        )
+
+    async def _fake_summarize(topic_name: str, *_args: object, **_kwargs: object) -> BriefingOutput:
+        return BriefingOutput(
+            overview=f"Édition {topic_name}",
+            reading_time_min=1,
+            cards=[
+                BriefingCard(
+                    title=f"Actu {topic_name}",
+                    bullets=["Fait 1", "Fait 2"],
+                    deep_dive="Détail.",
+                    sources=[
+                        SourceRef(
+                            title="Shared",
+                            url=item.url,
+                            is_paywalled=False,
+                            type="rss",
+                        )
+                    ],
+                )
+            ],
+        )
+
+    monkeypatch.setattr(fetcher, "fetch_source", _conditional_fetch)
+    monkeypatch.setattr(summarizer, "summarize_items", _fake_summarize)
+
+    # 1. Refresh Topic A -> sends etag=None, persists etag only for Topic A
+    r_a1 = client.post(f"/api/topics/{topic_a['id']}/briefing/refresh")
+    assert r_a1.status_code == 200
+    assert client.get(f"/api/topics/{topic_a['id']}/briefing").status_code == 200
+
+    # 2. Refresh Topic A again -> sends etag='"etag-shared-1"' and gets 304
+    r_a2 = client.post(f"/api/topics/{topic_a['id']}/briefing/refresh")
+    assert '"reason": "not_modified"' in r_a2.text
+
+    # 3. Refresh Topic B (sharing same Source) -> sends etag=None and generates its own briefing!
+    r_b = client.post(f"/api/topics/{topic_b['id']}/briefing/refresh")
+    assert r_b.status_code == 200
+    assert client.get(f"/api/topics/{topic_b['id']}/briefing").json()["overview"] == (
+        "Édition Sujet B"
+    )
+
+    # 4. Refresh cloned topic -> also sends etag=None and generates its own briefing!
+    r_clone = client.post(f"/api/topics/{cloned['id']}/briefing/refresh")
+    assert r_clone.status_code == 200
+    assert client.get(f"/api/topics/{cloned['id']}/briefing").json()["overview"] == (
+        f"Édition {cloned['name']}"
+    )
+
+    assert seen_etags_by_call == [None, '"etag-shared-1"', None, None]
+
+    # Verify API source read reflects each topic's own TopicSource cache metadata
+    db_session.expire_all()
+    for tid in (topic_a["id"], topic_b["id"], cloned["id"]):
+        link = db_session.get(TopicSource, (tid, src_a["id"]))
+        assert link is not None
+        assert link.etag == '"etag-shared-1"'
+        assert link.last_fetched_at is not None
+
+
+def test_briefing_persistence_enforces_30_edition_retention_per_topic(
+    client: TestClient,
+    db_session: Session,
+    test_engine: object,
+) -> None:
+    from sqlalchemy.engine import Engine
+
+    from app.routers import briefings as briefings_router
+
+    assert isinstance(test_engine, Engine)
+    assert briefings_router.MAX_BRIEFINGS_PER_TOPIC == 30
+
+    topic_a = client.post("/api/topics", json={"name": "Rétention A"}).json()
+    topic_b = client.post("/api/topics", json={"name": "Rétention B"}).json()
+
+    base = datetime(2026, 12, 1, 8, 0, tzinfo=UTC)
+    for idx in range(31):
+        db_session.add(
+            Briefing(
+                topic_id=topic_a["id"],
+                overview=f"Édition A-{idx}",
+                cards_json=_make_cards_json(f"Carte A-{idx}"),
+                reading_time_min=1,
+                created_at=base + timedelta(hours=idx),
+            )
+        )
+    db_session.add(
+        Briefing(
+            topic_id=topic_b["id"],
+            overview="Édition B intacte",
+            cards_json=_make_cards_json("Carte B"),
+            reading_time_min=1,
+            created_at=base,
+        )
+    )
+    db_session.commit()
+
+    # Persisting one more briefing (32nd) prunes the 2 oldest (A-0 and A-1) to keep 30
+    saved = briefings_router._persist_briefing_and_sources(
+        test_engine,
+        topic_a["id"],
+        BriefingOutput(
+            overview="Édition A-31 (dernière)",
+            reading_time_min=2,
+            cards=[
+                BriefingCard(
+                    title="Dernière carte",
+                    bullets=["Fait 1", "Fait 2"],
+                    deep_dive="Détail.",
+                    sources=[SourceRef(title="S", url="https://example.com/latest")],
+                )
+            ],
+        ),
+        [],
+    )
+    assert saved is not None
+
+    history_a = client.get(f"/api/topics/{topic_a['id']}/briefings?limit=50").json()
+    assert history_a["total"] == 30
+    overviews_a = [item["overview"] for item in history_a["items"]]
+    assert overviews_a[0] == "Édition A-31 (dernière)"
+    assert overviews_a[-1] == "Édition A-2"
+    assert "Édition A-0" not in overviews_a
+    assert "Édition A-1" not in overviews_a
+
+    # Other topic's briefings remain untouched
+    history_b = client.get(f"/api/topics/{topic_b['id']}/briefings").json()
+    assert history_b["total"] == 1
+    assert history_b["items"][0]["overview"] == "Édition B intacte"

@@ -50,8 +50,14 @@ def _is_tracking_query_param(name: str) -> bool:
     return lowered.startswith(_TRACKING_QUERY_PREFIXES) or lowered in _TRACKING_QUERY_PARAMS
 
 
-def normalize_article_url(raw_url: str) -> str:
-    """Canonicalize an article URL by stripping fragments and tracking parameters."""
+def normalize_article_url(raw_url: str, *, canonical: bool = True) -> str:
+    """Canonicalize an article URL by stripping fragments and tracking parameters.
+
+    When ``canonical`` is True (default), also strips a leading ``www.`` on multi-label
+    hosts and any non-root trailing slash for stable deduplication and reconciliation.
+    Pass ``canonical=False`` when preserving the publisher's exact host/path for HTTP
+    fetching or clickable links.
+    """
     candidate = raw_url.strip()
     if not candidate:
         return ""
@@ -64,6 +70,8 @@ def normalize_article_url(raw_url: str) -> str:
     hostname = (parsed.hostname or "").lower()
     if not hostname:
         return candidate
+    if canonical and hostname.startswith("www.") and hostname.count(".") >= 2:
+        hostname = hostname[4:]
     host_part = f"[{hostname}]" if ":" in hostname else hostname
 
     port = parsed.port
@@ -74,6 +82,10 @@ def normalize_article_url(raw_url: str) -> str:
     else:
         netloc = host_part
 
+    path = parsed.path
+    if canonical and path and path != "/":
+        path = path.rstrip("/") or "/"
+
     filtered_query = [
         (key, value)
         for key, value in parse_qsl(parsed.query, keep_blank_values=True)
@@ -81,7 +93,7 @@ def normalize_article_url(raw_url: str) -> str:
     ]
     query = urlencode(filtered_query, doseq=True)
 
-    return urlunparse((scheme, netloc, parsed.path, parsed.params, query, ""))
+    return urlunparse((scheme, netloc, path, parsed.params, query, ""))
 
 _GITHUB_HOSTS = {"github.com", "www.github.com"}
 _GITHUB_REPO_RE = re.compile(

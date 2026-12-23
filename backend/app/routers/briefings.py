@@ -11,7 +11,7 @@ import httpx
 from fastapi import APIRouter, Body, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import TypeAdapter
-from sqlalchemy import func, or_
+from sqlalchemy import delete, func, or_
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, SQLModel, select
@@ -45,6 +45,7 @@ router = APIRouter(tags=["briefings"])
 _CARDS_ADAPTER = TypeAdapter(list[BriefingCard])
 _URLS_ADAPTER = TypeAdapter(list[str])
 DEFAULT_KNOWN_URLS_EDITIONS = 10
+MAX_BRIEFINGS_PER_TOPIC = 30
 _topic_refresh_locks = topic_refresh_locks
 _get_topic_refresh_lock = get_topic_refresh_lock
 
@@ -164,11 +165,12 @@ def _extract_known_urls(briefings: Sequence[Briefing]) -> set[str]:
 
 def _apply_source_updates(
     session: Session,
+    topic_id: int,
     results: list[tuple[_SourceSnapshot, fetcher.FetchResult]],
     *,
     include_ok: bool,
 ) -> None:
-    """Persist HTTP cache headers and health status on Source rows in a short session."""
+    """Persist per-topic HTTP cache headers on TopicSource and health on Source."""
     for snap, result in results:
         if result.status == "ok" and not include_ok:
             continue
@@ -181,17 +183,24 @@ def _apply_source_updates(
             source.last_error_at = result.fetched_at
             session.add(source)
             continue
+
+        link = session.get(TopicSource, (topic_id, snap.id))
         if result.status == "ok":
-            source.etag = result.etag
-            source.last_modified = result.last_modified
             if result.feed_title and not source.title:
                 source.title = result.feed_title[:255]
+            if link is not None:
+                link.etag = result.etag
+                link.last_modified = result.last_modified
+                link.last_fetched_at = result.fetched_at
+                session.add(link)
         elif result.status == "not_modified":
-            if result.etag is not None:
-                source.etag = result.etag
-            if result.last_modified is not None:
-                source.last_modified = result.last_modified
-        source.last_fetched_at = result.fetched_at
+            if link is not None:
+                if result.etag is not None:
+                    link.etag = result.etag
+                if result.last_modified is not None:
+                    link.last_modified = result.last_modified
+                link.last_fetched_at = result.fetched_at
+                session.add(link)
         source.last_error = None
         source.last_error_at = None
         session.add(source)
@@ -199,14 +208,42 @@ def _apply_source_updates(
 
 def _persist_source_cache(
     db_engine: Engine,
+    topic_id: int,
     results: list[tuple[_SourceSnapshot, fetcher.FetchResult]],
     *,
     include_ok: bool,
 ) -> None:
     """Open a short write session to update source cache metadata."""
     with Session(db_engine) as session:
-        _apply_source_updates(session, results, include_ok=include_ok)
+        _apply_source_updates(session, topic_id, results, include_ok=include_ok)
         session.commit()
+
+
+def _prune_old_briefings(
+    session: Session,
+    topic_id: int,
+    *,
+    keep: int = MAX_BRIEFINGS_PER_TOPIC,
+) -> int:
+    """Delete briefings beyond the newest ``keep`` editions for ``topic_id``."""
+    if keep < 1:
+        return 0
+    stale_ids = [
+        bid
+        for bid in session.exec(
+            select(Briefing.id)
+            .where(Briefing.topic_id == topic_id)
+            .order_by(Briefing.created_at.desc(), Briefing.id.desc())
+            .offset(keep)
+        ).all()
+        if bid is not None
+    ]
+    if not stale_ids:
+        return 0
+    session.exec(
+        delete(Briefing).where(Briefing.id.in_(stale_ids))  # type: ignore[attr-defined]
+    )
+    return len(stale_ids)
 
 
 def _persist_briefing_and_sources(
@@ -219,7 +256,8 @@ def _persist_briefing_and_sources(
 ) -> BriefingRead | None:
     """Open a short write session to save a new Briefing and update source cache headers.
 
-    Returns ``None`` if the target topic was deleted while synthesis was in flight.
+    Enforces per-topic retention (``MAX_BRIEFINGS_PER_TOPIC``). Returns ``None`` if the
+    target topic was deleted while synthesis was in flight.
     """
     cards_json = json.dumps(
         [card.model_dump(mode="json") for card in output.cards],
@@ -230,7 +268,7 @@ def _persist_briefing_and_sources(
     )
     seen_urls_json = json.dumps(normalized_seen, ensure_ascii=False)
     with Session(db_engine) as session:
-        _apply_source_updates(session, results, include_ok=True)
+        _apply_source_updates(session, topic_id, results, include_ok=True)
         if session.get(Topic, topic_id) is None:
             session.commit()
             return None
@@ -242,6 +280,8 @@ def _persist_briefing_and_sources(
             reading_time_min=output.reading_time_min,
         )
         session.add(row)
+        session.flush()
+        _prune_old_briefings(session, topic_id)
         session.commit()
         session.refresh(row)
         return _serialize_briefing(row)
@@ -283,7 +323,7 @@ async def refresh_topic_briefing(
         topic_max_cards = topic.max_cards
 
         source_rows = session.exec(
-            select(Source)
+            select(Source, TopicSource)
             .join(TopicSource, TopicSource.source_id == Source.id)
             .where(TopicSource.topic_id == topic_id)
             .order_by(Source.id)
@@ -293,10 +333,10 @@ async def refresh_topic_briefing(
                 id=src.id,  # type: ignore[arg-type]
                 url=src.url,
                 type=src.type,
-                etag=src.etag,
-                last_modified=src.last_modified,
+                etag=link.etag,
+                last_modified=link.last_modified,
             )
-            for src in source_rows
+            for src, link in source_rows
         ]
         recent_rows = _get_recent_briefings(session, topic_id)
         latest_row = recent_rows[0] if recent_rows else None
@@ -419,7 +459,7 @@ async def refresh_topic_briefing(
                     reason = "no_new_items"
                     message = "Aucun nouvel élément détecté — édition en cache conservée."
 
-                _persist_source_cache(db_engine, results, include_ok=not all_errors)
+                _persist_source_cache(db_engine, topic_id, results, include_ok=not all_errors)
 
                 yield _format_sse("status", {"stage": "skipped", "message": message})
                 yield _format_sse(
@@ -449,12 +489,12 @@ async def refresh_topic_briefing(
                 )
             except summarizer.SummarizerError as exc:
                 ai_models.record_usage_attempts(db_engine, "summarize", attempts)
-                _persist_source_cache(db_engine, results, include_ok=False)
+                _persist_source_cache(db_engine, topic_id, results, include_ok=False)
                 yield _format_sse("error", {"code": exc.code, "message": str(exc)})
                 return
             except Exception:
                 ai_models.record_usage_attempts(db_engine, "summarize", attempts)
-                _persist_source_cache(db_engine, results, include_ok=False)
+                _persist_source_cache(db_engine, topic_id, results, include_ok=False)
                 yield _format_sse(
                     "error",
                     {
@@ -467,7 +507,7 @@ async def refresh_topic_briefing(
             ai_models.record_usage_attempts(db_engine, "summarize", attempts)
 
             if output is None:
-                _persist_source_cache(db_engine, results, include_ok=True)
+                _persist_source_cache(db_engine, topic_id, results, include_ok=True)
                 yield _format_sse(
                     "status",
                     {

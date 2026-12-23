@@ -634,10 +634,16 @@ async def fetch_source(
             raw_url = raw_link.strip() if isinstance(raw_link, str) else ""
             if not raw_url or urlparse(raw_url).scheme.lower() not in {"http", "https"}:
                 continue
-            entry_url = normalize_article_url(raw_url)
-            if not entry_url or entry_url in seen_urls or entry_url in normalized_skip_urls:
+            entry_key = normalize_article_url(raw_url)
+            entry_url = normalize_article_url(raw_url, canonical=False)
+            if (
+                not entry_key
+                or not entry_url
+                or entry_key in seen_urls
+                or entry_key in normalized_skip_urls
+            ):
                 continue
-            seen_urls.add(entry_url)
+            seen_urls.add(entry_key)
 
             published_at = _parse_entry_datetime(entry)
             if cutoff is not None and published_at is not None and published_at < cutoff:

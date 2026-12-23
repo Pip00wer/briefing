@@ -57,10 +57,14 @@ def _ensure_sqlite_columns(
     target_engine: Engine,
     table_name: str,
     columns_ddl: dict[str, str],
-) -> None:
-    """Idempotently add missing columns on pre-existing SQLite databases."""
+) -> set[str]:
+    """Idempotently add missing columns on pre-existing SQLite databases.
+
+    Returns the set of column names that were newly added.
+    """
     if target_engine.dialect.name != "sqlite":
-        return
+        return set()
+    added: set[str] = set()
     with target_engine.begin() as connection:
         existing = {
             row[1]
@@ -71,6 +75,44 @@ def _ensure_sqlite_columns(
                 connection.execute(
                     text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type};")
                 )
+                added.add(column_name)
+    return added
+
+
+def _backfill_topic_source_cache(target_engine: Engine) -> None:
+    """One-shot selective backfill of legacy Source cache columns onto TopicSource.
+
+    Copies ``etag``, ``last_modified``, and ``last_fetched_at`` only for topics that
+    already have at least one persisted briefing so newly cloned or never-refreshed
+    topics start with a clean NULL cache state.
+    """
+    if target_engine.dialect.name != "sqlite":
+        return
+    with target_engine.begin() as connection:
+        source_cols = {
+            row[1]
+            for row in connection.execute(text("PRAGMA table_info(sources);")).fetchall()
+        }
+        if not {"etag", "last_modified", "last_fetched_at"} <= source_cols:
+            return
+        connection.execute(
+            text(
+                """
+                UPDATE topic_sources
+                SET
+                    etag = (SELECT s.etag FROM sources s WHERE s.id = topic_sources.source_id),
+                    last_modified = (
+                        SELECT s.last_modified FROM sources s WHERE s.id = topic_sources.source_id
+                    ),
+                    last_fetched_at = (
+                        SELECT s.last_fetched_at FROM sources s WHERE s.id = topic_sources.source_id
+                    )
+                WHERE EXISTS (
+                    SELECT 1 FROM briefings b WHERE b.topic_id = topic_sources.topic_id
+                );
+                """
+            )
+        )
 
 
 def _ensure_sqlite_index(
@@ -111,6 +153,17 @@ def init_db(target_engine: Engine | None = None) -> None:
         },
     )
     _ensure_sqlite_index(resolved_engine, "ix_topics_theme_id", "topics", "theme_id")
+    added_topic_source_cols = _ensure_sqlite_columns(
+        resolved_engine,
+        "topic_sources",
+        {
+            "etag": "VARCHAR(512)",
+            "last_modified": "VARCHAR(255)",
+            "last_fetched_at": "DATETIME",
+        },
+    )
+    if added_topic_source_cols:
+        _backfill_topic_source_cache(resolved_engine)
 
 
 def get_engine() -> Engine:

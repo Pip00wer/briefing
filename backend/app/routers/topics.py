@@ -6,7 +6,7 @@ from collections.abc import Set as AbstractSet
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Response, status
-from sqlalchemy import func
+from sqlalchemy import delete, func
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, SQLModel, select
 
@@ -159,16 +159,21 @@ def to_topic_detail_read(topic: Topic, *, sources: list[SourceRead]) -> TopicDet
     )
 
 
-def to_source_read(source: Source, *, is_private: bool) -> SourceRead:
+def to_source_read(
+    source: Source,
+    *,
+    link: TopicSource | None = None,
+    is_private: bool = False,
+) -> SourceRead:
     return SourceRead(
         id=source.id,  # type: ignore[arg-type]
         url=source.url,
         type=source.type,  # type: ignore[arg-type]
         title=source.title,
-        is_private=is_private,
-        etag=source.etag,
-        last_modified=source.last_modified,
-        last_fetched_at=source.last_fetched_at,
+        is_private=link.is_private if link is not None else is_private,
+        etag=link.etag if link is not None else None,
+        last_modified=link.last_modified if link is not None else None,
+        last_fetched_at=link.last_fetched_at if link is not None else None,
         last_error=source.last_error,
         last_error_at=source.last_error_at,
     )
@@ -176,13 +181,13 @@ def to_source_read(source: Source, *, is_private: bool) -> SourceRead:
 
 def _get_topic_sources(session: Session, topic_id: int) -> list[SourceRead]:
     stmt = (
-        select(Source, TopicSource.is_private)
+        select(Source, TopicSource)
         .join(TopicSource, TopicSource.source_id == Source.id)
         .where(TopicSource.topic_id == topic_id)
         .order_by(Source.id)
     )
     rows = session.exec(stmt).all()
-    return [to_source_read(source, is_private=is_private) for source, is_private in rows]
+    return [to_source_read(source, link=link) for source, link in rows]
 
 
 def get_topic_sources(session: Session, topic_id: int) -> list[SourceRead]:
@@ -198,14 +203,14 @@ def get_topics_sources_map(
     if not topic_ids:
         return {}
     stmt = (
-        select(TopicSource.topic_id, Source, TopicSource.is_private)
+        select(TopicSource.topic_id, Source, TopicSource)
         .join(Source, TopicSource.source_id == Source.id)
         .where(TopicSource.topic_id.in_(topic_ids))  # type: ignore[attr-defined]
         .order_by(Source.id)
     )
     grouped: dict[int, list[SourceRead]] = {tid: [] for tid in topic_ids}
-    for tid, source, is_private in session.exec(stmt).all():
-        grouped.setdefault(tid, []).append(to_source_read(source, is_private=is_private))
+    for tid, source, link in session.exec(stmt).all():
+        grouped.setdefault(tid, []).append(to_source_read(source, link=link))
     return grouped
 
 
@@ -409,16 +414,41 @@ def move_topic(
     return to_topic_read(topic, source_count=count_topic_sources(session, topic_id))
 
 
+def purge_orphan_sources(
+    session: Session,
+    source_ids: Sequence[int] | None = None,
+) -> int:
+    """Delete ``Source`` rows no longer referenced by any ``TopicSource`` link."""
+    linked_exists = select(TopicSource.source_id).where(
+        TopicSource.source_id == Source.id
+    ).exists()
+    stmt = delete(Source).where(~linked_exists)
+    if source_ids is not None:
+        candidate_ids = list(dict.fromkeys(source_ids))
+        if not candidate_ids:
+            return 0
+        stmt = stmt.where(Source.id.in_(candidate_ids))  # type: ignore[attr-defined]
+    result = session.exec(stmt)
+    return int(result.rowcount or 0)
+
+
 @router.delete("/{topic_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_topic(topic_id: int, session: SessionDep) -> Response:
-    """Delete a topic and cascade its links and briefings (shared sources remain)."""
+    """Delete a topic, cascade its links/briefings, and purge newly orphan sources."""
     topic = _get_topic_or_404(session, topic_id)
     if is_topic_refresh_locked(topic_id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Une actualisation est déjà en cours pour ce sujet.",
         )
+    attached_source_ids = list(
+        session.exec(
+            select(TopicSource.source_id).where(TopicSource.topic_id == topic_id)
+        ).all()
+    )
     session.delete(topic)
+    session.flush()
+    purge_orphan_sources(session, attached_source_ids)
     session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -464,8 +494,9 @@ def _attach_source_url(
     )
     session.add(link)
     session.commit()
+    session.refresh(link)
 
-    return to_source_read(source, is_private=link.is_private)
+    return to_source_read(source, link=link)
 
 
 @router.post(
@@ -540,7 +571,7 @@ def update_source(
     session.refresh(source)
     session.refresh(link)
 
-    return to_source_read(source, is_private=link.is_private)
+    return to_source_read(source, link=link)
 
 
 @router.post(
@@ -613,11 +644,13 @@ def detach_source(
     source_id: int,
     session: SessionDep,
 ) -> Response:
-    """Detach a source from a topic without deleting the shared source cache row."""
+    """Detach a source from a topic and purge the ``Source`` row if no longer linked."""
     _get_topic_or_404(session, topic_id)
     link = session.get(TopicSource, (topic_id, source_id))
     if link is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source link not found")
     session.delete(link)
+    session.flush()
+    purge_orphan_sources(session, [source_id])
     session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
