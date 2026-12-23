@@ -11,6 +11,7 @@ import json
 import re
 import socket
 from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
@@ -269,6 +270,39 @@ def _looks_paywalled(text: str) -> bool:
     return bool(_PAYWALL_PATTERNS.search(text))
 
 
+def _has_usable_entry(parsed: feedparser.FeedParserDict) -> bool:
+    for entry in parsed.entries:
+        raw_link = entry.get("link") or entry.get("id") or ""
+        if (
+            isinstance(raw_link, str)
+            and urlparse(raw_link.strip()).scheme.lower() in {"http", "https"}
+        ):
+            return True
+    return False
+
+
+def _validate_parsed_feed(
+    parsed: feedparser.FeedParserDict,
+    *,
+    content_type: str | None = None,
+) -> str | None:
+    """Return a user-readable error if a 200 OK body is not a valid RSS/Atom feed."""
+    if parsed.entries and _has_usable_entry(parsed):
+        return None
+    is_html = "html" in (content_type or "").lower()
+    if parsed.bozo:
+        if is_html:
+            return "La réponse HTTP 200 est une page HTML et non un flux RSS/Atom valide."
+        bozo_exc = parsed.get("bozo_exception")
+        detail = type(bozo_exc).__name__ if bozo_exc is not None else "XML invalide"
+        return f"Flux RSS/Atom invalide ou malformé ({detail})."
+    if not parsed.version:
+        if is_html:
+            return "La réponse HTTP 200 est une page HTML et non un flux RSS/Atom valide."
+        return "Le document retourné n'est pas un flux RSS/Atom valide."
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Strict anti-SSRF validation & bounded HTTP client
 # ---------------------------------------------------------------------------
@@ -506,6 +540,7 @@ async def fetch_source(
     now: datetime | None = None,
     article_concurrency: int = DEFAULT_CONCURRENCY,
     fetch_articles: bool = True,
+    skip_urls: AbstractSet[str] = frozenset(),
     resolver: DnsResolver = _default_dns_resolve,
 ) -> FetchResult:
     """Fetch, conditionally cache, parse, and truncate a single public feed source."""
@@ -564,6 +599,19 @@ async def fetch_source(
             )
 
         parsed = await asyncio.to_thread(feedparser.parse, response.content)
+        feed_error = _validate_parsed_feed(
+            parsed,
+            content_type=response.headers.get("content-type"),
+        )
+        if feed_error is not None:
+            return FetchResult(
+                source_url=normalized_url,
+                source_type=source_type,
+                status="error",
+                status_code=response.status_code,
+                error=feed_error,
+            )
+
         feed_title_raw = parsed.feed.get("title")
         feed_title = (
             feed_title_raw.strip() if isinstance(feed_title_raw, str) and feed_title_raw else None
@@ -574,6 +622,11 @@ async def fetch_source(
             reference_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
             cutoff = reference_now - max_age
 
+        normalized_skip_urls = (
+            {norm for raw in skip_urls if (norm := normalize_article_url(raw))}
+            if skip_urls
+            else frozenset()
+        )
         candidates: list[tuple[str, str, str, str | None, datetime | None, str | None]] = []
         seen_urls: set[str] = set()
         for entry in parsed.entries:
@@ -582,7 +635,7 @@ async def fetch_source(
             if not raw_url or urlparse(raw_url).scheme.lower() not in {"http", "https"}:
                 continue
             entry_url = normalize_article_url(raw_url)
-            if not entry_url or entry_url in seen_urls:
+            if not entry_url or entry_url in seen_urls or entry_url in normalized_skip_urls:
                 continue
             seen_urls.add(entry_url)
 
@@ -699,6 +752,7 @@ async def fetch_sources(
     now: datetime | None = None,
     max_concurrency: int = DEFAULT_CONCURRENCY,
     fetch_articles: bool = True,
+    skip_urls: AbstractSet[str] = frozenset(),
     resolver: DnsResolver = _default_dns_resolve,
 ) -> list[FetchResult]:
     """Fetch multiple sources concurrently while isolating failures per source."""
@@ -723,6 +777,7 @@ async def fetch_sources(
                 max_age=max_age,
                 now=now,
                 fetch_articles=fetch_articles,
+                skip_urls=skip_urls,
                 resolver=resolver,
             )
 
