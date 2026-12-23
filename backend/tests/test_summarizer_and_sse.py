@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
-from app.models import Briefing, Source
+from app.models import Briefing, Source, TopicSource
 from app.schemas import BriefingCard, BriefingOutput, SourceRef
 from app.services import fetcher, summarizer
 
@@ -333,12 +333,12 @@ def test_sse_refresh_skips_gemini_when_all_sources_304_or_empty(
     assert events[-1][1]["briefing"]["overview"] == "Ancienne édition"
     assert gemini_called is False
 
-    # Verify source cache metadata was updated
+    # Verify per-topic source cache metadata was updated on TopicSource
     db_session.expire_all()
-    src_row = db_session.get(Source, attached["id"])
-    assert src_row is not None
-    assert src_row.last_fetched_at is not None
-    assert src_row.etag == '"etag-304"'
+    link_row = db_session.get(TopicSource, (topic["id"], attached["id"]))
+    assert link_row is not None
+    assert link_row.last_fetched_at is not None
+    assert link_row.etag == '"etag-304"'
 
     # Also test 200 OK containing only already-known URL -> still no Gemini call
     async def _fake_fetch_known(target: fetcher.SourceTarget, **_kw: Any) -> fetcher.FetchResult:
@@ -479,16 +479,22 @@ def test_sse_refresh_streams_cards_persists_briefing_and_updates_cache(
     assert current.json()["id"] == saved_id
     assert len(current.json()["cards"]) == 2
 
-    # Confirm source cache headers and feed titles were persisted
+    # Confirm per-topic cache headers on TopicSource and feed titles on Source were persisted
     db_session.expire_all()
     sources_in_db = {
         row.id: row for row in db_session.exec(select(Source)).all()
     }
-    assert sources_in_db[rss_src["id"]].etag == '"rss-etag-1"'
-    assert sources_in_db[rss_src["id"]].last_modified == "Sun, 20 Dec 2026 09:45:00 GMT"
+    links_in_db = {
+        row.source_id: row
+        for row in db_session.exec(
+            select(TopicSource).where(TopicSource.topic_id == topic["id"])
+        ).all()
+    }
+    assert links_in_db[rss_src["id"]].etag == '"rss-etag-1"'
+    assert links_in_db[rss_src["id"]].last_modified == "Sun, 20 Dec 2026 09:45:00 GMT"
+    assert links_in_db[rss_src["id"]].last_fetched_at is not None
     assert sources_in_db[rss_src["id"]].title == "Press Feed"
-    assert sources_in_db[rss_src["id"]].last_fetched_at is not None
-    assert sources_in_db[gh_src["id"]].etag == '"gh-etag-1"'
+    assert links_in_db[gh_src["id"]].etag == '"gh-etag-1"'
     assert sources_in_db[gh_src["id"]].title == "FastAPI Releases"
 
 
@@ -557,9 +563,9 @@ def test_sse_refresh_error_hides_secret_and_preserves_cache_and_etag(
         == "Édition valide conservée"
     )
     db_session.expire_all()
-    src_row = db_session.get(Source, src["id"])
-    assert src_row is not None
-    assert src_row.etag is None
+    link_row = db_session.get(TopicSource, (topic["id"], src["id"]))
+    assert link_row is not None
+    assert link_row.etag is None
 
 
 def test_public_slug_never_calls_fetcher_or_summarizer(
@@ -1253,7 +1259,9 @@ def test_sse_refresh_persists_and_clears_source_health_errors(
     assert recovered is not None
     assert recovered.last_error is None
     assert recovered.last_error_at is None
-    assert recovered.last_fetched_at is not None
+    recovered_link = db_session.get(TopicSource, (topic["id"], failing_src["id"]))
+    assert recovered_link is not None
+    assert recovered_link.last_fetched_at is not None
 
 
 def test_summarizer_retries_429_with_backoff_fallback_and_clean_error(

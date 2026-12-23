@@ -155,3 +155,135 @@ def test_init_db_migrates_legacy_topics_with_theme_columns(tmp_path: Path) -> No
         assert tuple(row) == (None, 0, 5)
     finally:
         legacy_engine.dispose()
+
+
+def test_init_db_migrates_topic_source_cache_columns_selectively_and_idempotently(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "legacy_topic_source_cache.db"
+    legacy_engine = create_db_engine(f"sqlite:///{db_file}", busy_timeout_ms=5000)
+    try:
+        with legacy_engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE topics (
+                        id INTEGER PRIMARY KEY,
+                        name VARCHAR(120) NOT NULL,
+                        slug VARCHAR(140) NOT NULL UNIQUE,
+                        is_public BOOLEAN NOT NULL DEFAULT 0,
+                        created_at DATETIME NOT NULL
+                    );
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE sources (
+                        id INTEGER PRIMARY KEY,
+                        url VARCHAR(2048) NOT NULL UNIQUE,
+                        type VARCHAR(32) NOT NULL,
+                        title VARCHAR(255),
+                        etag VARCHAR(512),
+                        last_modified VARCHAR(255),
+                        last_fetched_at DATETIME
+                    );
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE topic_sources (
+                        topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+                        source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                        is_private BOOLEAN NOT NULL DEFAULT 0,
+                        PRIMARY KEY (topic_id, source_id)
+                    );
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE briefings (
+                        id INTEGER PRIMARY KEY,
+                        topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+                        overview TEXT NOT NULL,
+                        cards_json TEXT NOT NULL,
+                        reading_time_min INTEGER NOT NULL DEFAULT 2,
+                        created_at DATETIME NOT NULL
+                    );
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO topics (id, name, slug, is_public, created_at) VALUES "
+                    "(1, 'Topic A', 'topic-a', 0, '2026-01-01 00:00:00'), "
+                    "(2, 'Topic B', 'topic-b', 0, '2026-01-01 00:00:00');"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO sources "
+                    "(id, url, type, title, etag, last_modified, last_fetched_at) "
+                    "VALUES (1, 'https://example.com/feed.xml', 'rss', 'Feed', '\"v1\"', "
+                    "'Mon, 01 Jan 2026 08:00:00 GMT', '2026-01-01 08:00:00');"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO topic_sources (topic_id, source_id, is_private) VALUES "
+                    "(1, 1, 0), (2, 1, 0);"
+                )
+            )
+            # Only Topic 1 already has a briefing; Topic 2 is brand-new / cloned.
+            conn.execute(
+                text(
+                    "INSERT INTO briefings "
+                    "(id, topic_id, overview, cards_json, reading_time_min, created_at) "
+                    "VALUES (1, 1, 'Édition A', '[]', 1, '2026-01-01 08:05:00');"
+                )
+            )
+
+        init_db(legacy_engine)
+
+        cols = {col["name"] for col in inspect(legacy_engine).get_columns("topic_sources")}
+        assert {"etag", "last_modified", "last_fetched_at"} <= cols
+
+        with legacy_engine.connect() as conn:
+            row_a = conn.execute(
+                text(
+                    "SELECT etag, last_modified, last_fetched_at "
+                    "FROM topic_sources WHERE topic_id = 1 AND source_id = 1;"
+                )
+            ).one()
+            row_b = conn.execute(
+                text(
+                    "SELECT etag, last_modified, last_fetched_at "
+                    "FROM topic_sources WHERE topic_id = 2 AND source_id = 1;"
+                )
+            ).one()
+
+        assert tuple(row_a) == ('"v1"', "Mon, 01 Jan 2026 08:00:00 GMT", "2026-01-01 08:00:00")
+        assert tuple(row_b) == (None, None, None)
+
+        # Explicitly update Topic 1's etag and re-run init_db: must NOT overwrite on repeated boot
+        with legacy_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE topic_sources SET etag = '\"v2\"' "
+                    "WHERE topic_id = 1 AND source_id = 1;"
+                )
+            )
+        init_db(legacy_engine)
+
+        with legacy_engine.connect() as conn:
+            etag_after = conn.execute(
+                text("SELECT etag FROM topic_sources WHERE topic_id = 1 AND source_id = 1;")
+            ).scalar()
+        assert etag_after == '"v2"'
+    finally:
+        legacy_engine.dispose()

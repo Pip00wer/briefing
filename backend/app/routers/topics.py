@@ -159,16 +159,21 @@ def to_topic_detail_read(topic: Topic, *, sources: list[SourceRead]) -> TopicDet
     )
 
 
-def to_source_read(source: Source, *, is_private: bool) -> SourceRead:
+def to_source_read(
+    source: Source,
+    *,
+    link: TopicSource | None = None,
+    is_private: bool = False,
+) -> SourceRead:
     return SourceRead(
         id=source.id,  # type: ignore[arg-type]
         url=source.url,
         type=source.type,  # type: ignore[arg-type]
         title=source.title,
-        is_private=is_private,
-        etag=source.etag,
-        last_modified=source.last_modified,
-        last_fetched_at=source.last_fetched_at,
+        is_private=link.is_private if link is not None else is_private,
+        etag=link.etag if link is not None else None,
+        last_modified=link.last_modified if link is not None else None,
+        last_fetched_at=link.last_fetched_at if link is not None else None,
         last_error=source.last_error,
         last_error_at=source.last_error_at,
     )
@@ -176,13 +181,13 @@ def to_source_read(source: Source, *, is_private: bool) -> SourceRead:
 
 def _get_topic_sources(session: Session, topic_id: int) -> list[SourceRead]:
     stmt = (
-        select(Source, TopicSource.is_private)
+        select(Source, TopicSource)
         .join(TopicSource, TopicSource.source_id == Source.id)
         .where(TopicSource.topic_id == topic_id)
         .order_by(Source.id)
     )
     rows = session.exec(stmt).all()
-    return [to_source_read(source, is_private=is_private) for source, is_private in rows]
+    return [to_source_read(source, link=link) for source, link in rows]
 
 
 def get_topic_sources(session: Session, topic_id: int) -> list[SourceRead]:
@@ -198,14 +203,14 @@ def get_topics_sources_map(
     if not topic_ids:
         return {}
     stmt = (
-        select(TopicSource.topic_id, Source, TopicSource.is_private)
+        select(TopicSource.topic_id, Source, TopicSource)
         .join(Source, TopicSource.source_id == Source.id)
         .where(TopicSource.topic_id.in_(topic_ids))  # type: ignore[attr-defined]
         .order_by(Source.id)
     )
     grouped: dict[int, list[SourceRead]] = {tid: [] for tid in topic_ids}
-    for tid, source, is_private in session.exec(stmt).all():
-        grouped.setdefault(tid, []).append(to_source_read(source, is_private=is_private))
+    for tid, source, link in session.exec(stmt).all():
+        grouped.setdefault(tid, []).append(to_source_read(source, link=link))
     return grouped
 
 
@@ -464,8 +469,9 @@ def _attach_source_url(
     )
     session.add(link)
     session.commit()
+    session.refresh(link)
 
-    return to_source_read(source, is_private=link.is_private)
+    return to_source_read(source, link=link)
 
 
 @router.post(
@@ -540,7 +546,7 @@ def update_source(
     session.refresh(source)
     session.refresh(link)
 
-    return to_source_read(source, is_private=link.is_private)
+    return to_source_read(source, link=link)
 
 
 @router.post(
