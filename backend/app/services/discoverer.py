@@ -9,16 +9,19 @@ from collections.abc import Callable, Iterable
 from typing import Any
 from urllib.parse import urlparse
 
+import httpx
 from google.genai import types
 from pydantic import BaseModel, Field, ValidationError
 
 from app.config import get_settings
 from app.schemas import DiscoveredSource
 from app.services import fetcher, summarizer
-from app.services.fetcher import DnsResolver, SSRFBlockedError
-from app.utils import KeywordLang, normalize_source_url
+from app.services.fetcher import DnsResolver
+from app.utils import KeywordLang, SourceType, normalize_source_url
 
 _MAX_CANDIDATES_FROM_LLM = 12
+PROBE_TIMEOUT_SECONDS = 5.0
+PROBE_CONCURRENCY = 5
 _GROUNDING_REDIRECT_HOSTS = frozenset({"vertexaisearch.cloud.google.com"})
 _NON_PUBLIC_HOST_SUFFIXES = (".local", ".internal", ".localhost", ".lan", ".home")
 
@@ -54,7 +57,7 @@ titre officiel du média est un nom propre.
 
 
 class _CandidateSuggestion(BaseModel):
-    title: str = Field(min_length=1, max_length=255)
+    title: str | None = Field(default=None, max_length=255)
     url: str = Field(min_length=1, max_length=2048)
     description: str | None = Field(default=None, max_length=300)
 
@@ -162,31 +165,34 @@ def _is_obviously_disallowed_host(url: str) -> bool:
     return any(host.endswith(suffix) for suffix in _NON_PUBLIC_HOST_SUFFIXES)
 
 
-async def _validate_candidate(
+async def _probe_candidate(
     candidate: _CandidateSuggestion,
     *,
+    normalized_url: str,
+    source_type: SourceType,
+    http_client: httpx.AsyncClient,
+    semaphore: asyncio.Semaphore,
     resolver: DnsResolver,
 ) -> DiscoveredSource | None:
-    """Normalize and SSRF-validate a single candidate suggestion."""
-    raw_url = candidate.url.strip()
-    if not raw_url:
-        return None
+    """SSRF-validate and live-probe a candidate feed URL without scraping articles."""
+    async with semaphore:
+        probe = await fetcher.fetch_source(
+            normalized_url,
+            client=http_client,
+            timeout=PROBE_TIMEOUT_SECONDS,
+            max_items=1,
+            max_age=None,
+            fetch_articles=False,
+            resolver=resolver,
+        )
 
-    try:
-        normalized_url, source_type = normalize_source_url(raw_url)
-    except ValueError:
-        return None
-
-    if _is_obviously_disallowed_host(normalized_url):
-        return None
-
-    try:
-        await fetcher.validate_url_ssrf(normalized_url, resolver=resolver)
-    except SSRFBlockedError:
+    if probe.status != "ok" or not probe.items:
         return None
 
     hostname = (urlparse(normalized_url).hostname or "").removeprefix("www.")
-    title = candidate.title.strip()[:255] or hostname or normalized_url
+    raw_title = (candidate.title or "").strip()
+    feed_title = (probe.feed_title or "").strip()
+    title = (raw_title or feed_title or hostname or normalized_url)[:255]
     description = candidate.description.strip()[:300] if candidate.description else None
     return DiscoveredSource(
         url=normalized_url,
@@ -202,23 +208,60 @@ async def _filter_and_validate_candidates(
     existing_urls: set[str],
     max_results: int,
     resolver: DnsResolver,
+    http_client: httpx.AsyncClient | None = None,
 ) -> list[DiscoveredSource]:
-    """Normalize, deduplicate, and SSRF-validate candidate source URLs concurrently."""
-    candidate_list = list(candidates)
-    if not candidate_list:
-        return []
-
-    checked = await asyncio.gather(
-        *(_validate_candidate(candidate, resolver=resolver) for candidate in candidate_list)
-    )
-
-    validated: list[DiscoveredSource] = []
+    """Normalize, deduplicate, SSRF-check, and live-probe candidate feed URLs concurrently."""
+    unique_candidates: list[tuple[_CandidateSuggestion, str, SourceType]] = []
     seen_urls: set[str] = set(existing_urls)
 
-    for item in checked:
-        if item is None or item.url in seen_urls:
+    for candidate in candidates:
+        raw_url = candidate.url.strip()
+        if not raw_url:
             continue
-        seen_urls.add(item.url)
+        try:
+            normalized_url, source_type = normalize_source_url(raw_url)
+        except ValueError:
+            continue
+        if _is_obviously_disallowed_host(normalized_url):
+            continue
+        if normalized_url in seen_urls:
+            continue
+        seen_urls.add(normalized_url)
+        unique_candidates.append((candidate, normalized_url, source_type))
+
+    if not unique_candidates:
+        return []
+
+    semaphore = asyncio.Semaphore(max(1, PROBE_CONCURRENCY))
+    owns_client = http_client is None
+    active_http_client = http_client or httpx.AsyncClient(
+        timeout=httpx.Timeout(PROBE_TIMEOUT_SECONDS),
+        follow_redirects=False,
+        headers={"User-Agent": fetcher.USER_AGENT},
+    )
+
+    try:
+        checked = await asyncio.gather(
+            *(
+                _probe_candidate(
+                    candidate,
+                    normalized_url=normalized_url,
+                    source_type=source_type,
+                    http_client=active_http_client,
+                    semaphore=semaphore,
+                    resolver=resolver,
+                )
+                for candidate, normalized_url, source_type in unique_candidates
+            )
+        )
+    finally:
+        if owns_client:
+            await active_http_client.aclose()
+
+    validated: list[DiscoveredSource] = []
+    for item in checked:
+        if item is None:
+            continue
         validated.append(item)
         if len(validated) >= max_results:
             break
@@ -279,6 +322,7 @@ async def discover_sources(
     model: str | None = None,
     fallback_model: Any = summarizer.UNSET,
     client: Any | None = None,
+    http_client: httpx.AsyncClient | None = None,
     resolver: DnsResolver = fetcher._default_dns_resolve,
     on_attempt: Callable[[summarizer.GeminiAttemptLog], None] | None = None,
 ) -> tuple[list[DiscoveredSource], bool, str | None]:
@@ -405,5 +449,11 @@ async def discover_sources(
         existing_urls=normalized_existing,
         max_results=max_results,
         resolver=resolver,
+        http_client=http_client,
     )
+    if parsed.suggestions and not suggestions and notice is None:
+        notice = (
+            "Aucun des flux proposés n'a répondu comme flux RSS/Atom actif ; "
+            "essayez d'autres mots-clés ou l'onglet Mot-clé."
+        )
     return suggestions, grounding_used, notice

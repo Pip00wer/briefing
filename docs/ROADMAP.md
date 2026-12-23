@@ -43,9 +43,9 @@ Feuille de route opérationnelle issue de l’audit V1 et des arbitrages produit
   - [`backend/app/services/discoverer.py`](../backend/app/services/discoverer.py)
   - [`backend/tests/test_source_discovery.py`](../backend/tests/test_source_discovery.py)
 - **Actions :**
-  - [ ] Après `validate_url_ssrf`, sonder chaque candidat en parallèle (avec `asyncio.Semaphore`, timeout court ~5 s, `fetch_articles=False`) via `safe_get` + `feedparser.parse`.
-  - [ ] Écarter les candidats en erreur HTTP (`>= 400`), non-RSS (`bozo` sans entrées / HTML) ou timeout ; récupérer au passage le vrai titre du flux s’il manque.
-  - [ ] Adapter les tests hors-ligne dans `test_source_discovery.py`.
+  - [x] Après `validate_url_ssrf`, sonder chaque candidat en parallèle (avec `asyncio.Semaphore`, timeout court ~5 s, `fetch_articles=False`) via `safe_get` + `feedparser.parse`.
+  - [x] Écarter les candidats en erreur HTTP (`>= 400`), non-RSS (`bozo` sans entrées / HTML) ou timeout ; récupérer au passage le vrai titre du flux s’il manque.
+  - [x] Adapter les tests hors-ligne dans `test_source_discovery.py`.
 
 ### PR 1.3 — Correction du cache `ETag`/`Last-Modified` partagé, normalisation URL & hygiène SQLite
 - **Impact :** Débloque les sources partagées entre sujets et le clonage, évite des retries Gemini inutiles et empêche SQLite de grossir indéfiniment.
