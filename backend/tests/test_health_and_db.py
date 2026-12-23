@@ -144,15 +144,18 @@ def test_init_db_migrates_legacy_topics_with_theme_columns(tmp_path: Path) -> No
         inspector = inspect(legacy_engine)
         assert "themes" in inspector.get_table_names()
         cols = {col["name"] for col in inspector.get_columns("topics")}
-        assert {"theme_id", "position", "max_cards"} <= cols
+        assert {"theme_id", "position", "max_cards", "editorial_focus", "language"} <= cols
         index_names = {idx["name"] for idx in inspector.get_indexes("topics")}
         assert "ix_topics_theme_id" in index_names
 
         with legacy_engine.connect() as conn:
             row = conn.execute(
-                text("SELECT theme_id, position, max_cards FROM topics WHERE id = 1;")
+                text(
+                    "SELECT theme_id, position, max_cards, editorial_focus, language "
+                    "FROM topics WHERE id = 1;"
+                )
             ).one()
-        assert tuple(row) == (None, 0, 5)
+        assert tuple(row) == (None, 0, 5, None, "fr")
     finally:
         legacy_engine.dispose()
 

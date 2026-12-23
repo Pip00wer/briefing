@@ -21,6 +21,7 @@ class SourceType(StrEnum):
 
 DEFAULT_TOPIC_MAX_CARDS = 5
 DEFAULT_SUBTOPIC_MAX_CARDS = 3
+DEFAULT_TOPIC_LANGUAGE = "fr"
 
 
 class Theme(SQLModel, table=True):
@@ -57,6 +58,8 @@ class Topic(SQLModel, table=True):
     )
     position: int = Field(default=0, nullable=False)
     max_cards: int = Field(default=DEFAULT_TOPIC_MAX_CARDS, ge=1, le=5, nullable=False)
+    editorial_focus: str | None = Field(default=None, max_length=300)
+    language: str = Field(default=DEFAULT_TOPIC_LANGUAGE, max_length=8, nullable=False)
 
 
 class Source(SQLModel, table=True):
