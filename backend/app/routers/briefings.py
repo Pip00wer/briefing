@@ -367,7 +367,11 @@ async def refresh_topic_briefing(
                     )
                     async with semaphore:
                         try:
-                            res = await fetcher.fetch_source(target, client=http_client)
+                            res = await fetcher.fetch_source(
+                                target,
+                                client=http_client,
+                                skip_urls=known_urls,
+                            )
                         except Exception:
                             res = fetcher.FetchResult(
                                 source_url=snap.url,

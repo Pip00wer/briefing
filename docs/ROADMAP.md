@@ -31,10 +31,10 @@ Feuille de route opérationnelle issue de l’audit V1 et des arbitrages produit
   - [`backend/tests/test_fetcher.py`](../backend/tests/test_fetcher.py)
   - [`backend/tests/test_summarizer_and_sse.py`](../backend/tests/test_summarizer_and_sse.py)
 - **Actions :**
-  - [ ] Ajouter `skip_urls: AbstractSet[str] = frozenset()` à `fetch_source()` et filtrer les entrées déjà connues (après `normalize_article_url`) **avant** `_extract_item_content` (`safe_get` + `trafilatura`).
-  - [ ] Passer `known_urls` depuis `refresh_topic_briefing()` dans `briefings.py`.
-  - [ ] Dans `fetch_source()`, retourner `status="error"` explicite quand `parsed.bozo` est vrai avec `0` entrée (ou quand la réponse `200` est du HTML sans flux RSS/Atom valide), afin d’alimenter `Source.last_error` au lieu de marquer la source OK.
-  - [ ] Couvrir les deux cas dans `test_fetcher.py` (aucun `safe_get` article pour une URL déjà connue ; page HTML 200 → `status="error"`).
+  - [x] Ajouter `skip_urls: AbstractSet[str] = frozenset()` à `fetch_source()` et filtrer les entrées déjà connues (après `normalize_article_url`) **avant** `_extract_item_content` (`safe_get` + `trafilatura`).
+  - [x] Passer `known_urls` depuis `refresh_topic_briefing()` dans `briefings.py`.
+  - [x] Dans `fetch_source()`, retourner `status="error"` explicite quand `parsed.bozo` est vrai avec `0` entrée (ou quand la réponse `200` est du HTML sans flux RSS/Atom valide), afin d’alimenter `Source.last_error` au lieu de marquer la source OK.
+  - [x] Couvrir les deux cas dans `test_fetcher.py` (aucun `safe_get` article pour une URL déjà connue ; page HTML 200 → `status="error"`).
 
 ### PR 1.2 — Validation réelle des flux dans la découverte IA (`discoverer.py`)
 - **Impact :** Élimine les suggestions 404 ou non-RSS (notamment en fallback sans Grounding).

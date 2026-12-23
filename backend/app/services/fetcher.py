@@ -11,6 +11,7 @@ import json
 import re
 import socket
 from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
@@ -539,6 +540,7 @@ async def fetch_source(
     now: datetime | None = None,
     article_concurrency: int = DEFAULT_CONCURRENCY,
     fetch_articles: bool = True,
+    skip_urls: AbstractSet[str] = frozenset(),
     resolver: DnsResolver = _default_dns_resolve,
 ) -> FetchResult:
     """Fetch, conditionally cache, parse, and truncate a single public feed source."""
@@ -620,6 +622,11 @@ async def fetch_source(
             reference_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
             cutoff = reference_now - max_age
 
+        normalized_skip_urls = (
+            {norm for raw in skip_urls if (norm := normalize_article_url(raw))}
+            if skip_urls
+            else frozenset()
+        )
         candidates: list[tuple[str, str, str, str | None, datetime | None, str | None]] = []
         seen_urls: set[str] = set()
         for entry in parsed.entries:
@@ -628,7 +635,7 @@ async def fetch_source(
             if not raw_url or urlparse(raw_url).scheme.lower() not in {"http", "https"}:
                 continue
             entry_url = normalize_article_url(raw_url)
-            if not entry_url or entry_url in seen_urls:
+            if not entry_url or entry_url in seen_urls or entry_url in normalized_skip_urls:
                 continue
             seen_urls.add(entry_url)
 
@@ -745,6 +752,7 @@ async def fetch_sources(
     now: datetime | None = None,
     max_concurrency: int = DEFAULT_CONCURRENCY,
     fetch_articles: bool = True,
+    skip_urls: AbstractSet[str] = frozenset(),
     resolver: DnsResolver = _default_dns_resolve,
 ) -> list[FetchResult]:
     """Fetch multiple sources concurrently while isolating failures per source."""
@@ -769,6 +777,7 @@ async def fetch_sources(
                 max_age=max_age,
                 now=now,
                 fetch_articles=fetch_articles,
+                skip_urls=skip_urls,
                 resolver=resolver,
             )
 

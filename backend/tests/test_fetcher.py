@@ -774,3 +774,77 @@ def test_fetch_source_rejects_html_and_malformed_empty_feeds_as_errors() -> None
         assert bozo_ok_res.items[0].url == "https://news.example.com/articles/bozo-ok"
 
     asyncio.run(run())
+
+
+def test_fetch_source_skips_known_urls_before_article_html_fetch() -> None:
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+    rss_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Flux Actu</title>
+    <item>
+      <title>Déjà vu 1</title>
+      <link>https://news.example.com/articles/already-seen-1?utm_source=rss</link>
+      <pubDate>{format_datetime(now - timedelta(hours=1), usegmt=True)}</pubDate>
+      <description>Chapô court.</description>
+    </item>
+    <item>
+      <title>Déjà vu 2</title>
+      <link>https://news.example.com/articles/already-seen-2?fbclid=xyz</link>
+      <pubDate>{format_datetime(now - timedelta(hours=2), usegmt=True)}</pubDate>
+      <description>Chapô court.</description>
+    </item>
+    <item>
+      <title>Nouvel article</title>
+      <link>https://news.example.com/articles/fresh-story?utm_medium=feed</link>
+      <pubDate>{format_datetime(now - timedelta(hours=3), usegmt=True)}</pubDate>
+      <description>Chapô court.</description>
+    </item>
+  </channel>
+</rss>
+""".encode()
+
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if str(request.url).endswith("/rss.xml"):
+            return httpx.Response(200, content=rss_payload)
+        if str(request.url).endswith("/fresh-story"):
+            return httpx.Response(
+                200,
+                content=b"<html><body><article><p>Texte complet frais.</p></article></body></html>",
+            )
+        raise AssertionError(f"Unexpected article fetch for already-known URL: {request.url}")
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with patch.object(
+                fetcher.trafilatura,
+                "extract",
+                return_value="Texte complet frais.",
+            ) as mock_extract:
+                result = await fetch_source(
+                    "https://news.example.com/rss.xml",
+                    client=client,
+                    max_items=1,
+                    now=now,
+                    skip_urls={
+                        "https://news.example.com/articles/already-seen-1?fbclid=old",
+                        "https://news.example.com/articles/already-seen-2",
+                    },
+                    resolver=_public_dns,
+                )
+
+        assert result.status == "ok"
+        assert requested_urls == [
+            "https://news.example.com/rss.xml",
+            "https://news.example.com/articles/fresh-story",
+        ]
+        assert mock_extract.call_count == 1
+        assert [item.url for item in result.items] == [
+            "https://news.example.com/articles/fresh-story"
+        ]
+        assert result.items[0].content == "Texte complet frais."
+
+    asyncio.run(run())

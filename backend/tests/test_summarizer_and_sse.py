@@ -1380,3 +1380,107 @@ def test_sse_refresh_rejects_concurrent_refresh_on_same_topic(
     unlocked_resp = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
     assert unlocked_resp.status_code == 200
     assert _parse_sse(unlocked_resp.text)[-1][1]["reason"] == "not_modified"
+
+
+def test_sse_refresh_passes_known_urls_to_fetcher_and_persists_html_feed_error(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    topic = client.post("/api/topics", json={"name": "Incrémental"}).json()
+    src = client.post(
+        f"/api/topics/{topic['id']}/sources",
+        json={"url": "https://example.com/feed.xml"},
+    ).json()
+
+    db_session.add(
+        Briefing(
+            topic_id=topic["id"],
+            overview="Édition précédente",
+            cards_json=json.dumps(
+                [
+                    BriefingCard(
+                        title="Déjà couvert",
+                        bullets=["Point A", "Point B"],
+                        deep_dive="Détail.",
+                        sources=[
+                            SourceRef(
+                                title="Ancien",
+                                url="https://example.com/articles/cited?utm_source=old",
+                                is_paywalled=False,
+                                type="rss",
+                            )
+                        ],
+                        has_paywall=False,
+                    ).model_dump(mode="json")
+                ]
+            ),
+            seen_urls_json=json.dumps(["https://example.com/articles/seen-only"]),
+            reading_time_min=1,
+        )
+    )
+    db_session.commit()
+
+    real_fetch_source = fetcher.fetch_source
+    captured_skip_urls: list[set[str]] = []
+
+    async def _capture_skip_urls(
+        target: fetcher.SourceTarget,
+        **kwargs: Any,
+    ) -> fetcher.FetchResult:
+        captured_skip_urls.append(set(kwargs.get("skip_urls", ())))
+        return fetcher.FetchResult(
+            source_url=target.url,
+            source_type="rss",
+            status="ok",
+            items=[],
+        )
+
+    monkeypatch.setattr(fetcher, "fetch_source", _capture_skip_urls)
+    r1 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert r1.status_code == 200
+    assert _parse_sse(r1.text)[-1][1]["reason"] == "no_new_items"
+    assert captured_skip_urls == [
+        {
+            "https://example.com/articles/cited",
+            "https://example.com/articles/seen-only",
+        }
+    ]
+
+    # When a source returns an HTML 200 page, fetch_source marks it as error -> Source.last_error.
+    import httpx
+
+    async def _public_dns(_host: str, _port: int) -> list[str]:
+        return ["93.184.216.34"]
+
+    def _html_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html; charset=utf-8"},
+            content=b"<!DOCTYPE html><html><body><h1>Not a feed</h1></body></html>",
+        )
+
+    async def _fetch_against_html(
+        target: fetcher.SourceTarget,
+        **kwargs: Any,
+    ) -> fetcher.FetchResult:
+        kwargs.pop("client", None)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_html_handler)) as mock_client:
+            return await real_fetch_source(
+                target,
+                client=mock_client,
+                resolver=_public_dns,
+                **kwargs,
+            )
+
+    monkeypatch.setattr(fetcher, "fetch_source", _fetch_against_html)
+    r2 = client.post(f"/api/topics/{topic['id']}/briefing/refresh")
+    assert r2.status_code == 200
+    assert _parse_sse(r2.text)[-1][1]["reason"] == "fetch_error"
+
+    db_session.expire_all()
+    src_row = db_session.get(Source, src["id"])
+    assert src_row is not None
+    assert src_row.last_error is not None
+    assert "HTML" in src_row.last_error
+    assert src_row.last_error_at is not None
