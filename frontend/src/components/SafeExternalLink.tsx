@@ -1,10 +1,12 @@
+import type { CSSProperties, ReactNode } from 'react'
 import { extractHostname, sanitizeHttpUrl } from '../lib/security'
 
 interface SafeExternalLinkProps {
   url: string
   label?: string
   className?: string
-  children?: React.ReactNode
+  style?: CSSProperties
+  children?: ReactNode
 }
 
 /**
@@ -15,6 +17,7 @@ export function SafeExternalLink({
   url,
   label,
   className = '',
+  style,
   children,
 }: SafeExternalLinkProps) {
   const safeUrl = sanitizeHttpUrl(url)
@@ -22,7 +25,11 @@ export function SafeExternalLink({
 
   if (!safeUrl) {
     return (
-      <span className={`cursor-not-allowed opacity-70 ${className}`} title="Lien invalide masqué">
+      <span
+        className={`cursor-not-allowed opacity-70 ${className}`}
+        style={style}
+        title="Lien invalide masqué"
+      >
         {display}
       </span>
     )
@@ -34,6 +41,7 @@ export function SafeExternalLink({
       target="_blank"
       rel="noopener noreferrer"
       className={className}
+      style={style}
     >
       {display}
     </a>

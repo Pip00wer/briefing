@@ -137,6 +137,8 @@ export function useThemePagination<K extends string | number>({
       const navEl = tabsRef.current
       if (navEl && navEl.getBoundingClientRect().top < 0) {
         navEl.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      } else if (!navEl && typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' })
       }
     }
   }, [])
@@ -172,6 +174,9 @@ export function useThemePagination<K extends string | number>({
     if (!canNavigate) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+      if (typeof document !== 'undefined' && document.querySelector('[data-modal-open="true"]')) {
+        return
+      }
       if (
         shouldIgnoreKeyboardNav(event.target, {
           metaKey: event.metaKey,
