@@ -7,6 +7,7 @@ interface HistoryPanelProps {
   topicId: number
   refreshKey: number
   selectedBriefingId: number | null
+  embedded?: boolean
   onSelectBriefing: (briefing: BriefingRead) => void
 }
 
@@ -16,6 +17,7 @@ export function HistoryPanel({
   topicId,
   refreshKey,
   selectedBriefingId,
+  embedded = false,
   onSelectBriefing,
 }: HistoryPanelProps) {
   const [items, setItems] = useState<BriefingRead[]>([])
@@ -54,16 +56,20 @@ export function HistoryPanel({
 
   return (
     <section
-      className="mb-6 rounded-xl border p-5"
-      style={{
-        borderColor: 'var(--border-rule)',
-        backgroundColor: 'var(--bg-surface)',
-      }}
+      className={embedded ? '' : 'mb-6 rounded-xl border p-5'}
+      style={
+        embedded
+          ? undefined
+          : {
+              borderColor: 'var(--border-rule)',
+              backgroundColor: 'var(--bg-surface)',
+            }
+      }
     >
       <div className="mb-3 flex items-baseline justify-between gap-2">
-        <h2 className="font-editorial text-lg font-semibold">Éditions précédentes</h2>
+        {!embedded && <h2 className="font-display text-lg font-bold">Éditions précédentes</h2>}
         {total > 0 && (
-          <span className="text-xs" style={{ color: 'var(--ink-muted)' }}>
+          <span className="font-mono text-xs" style={{ color: 'var(--ink-muted)' }}>
             {total} édition{total > 1 ? 's' : ''} archivée{total > 1 ? 's' : ''}
           </span>
         )}

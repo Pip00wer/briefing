@@ -69,9 +69,11 @@ interface WorkspaceSidebarProps {
   themes: ThemeRead[]
   standaloneTopics: TopicRead[]
   selection: WorkspaceSelection | null
-  collapsed: boolean
-  mobileOpen: boolean
-  onCloseMobile: () => void
+  embedded?: boolean
+  collapsed?: boolean
+  mobileOpen?: boolean
+  onCloseMobile?: () => void
+  onCloseDrawer?: () => void
   onSelect: (selection: WorkspaceSelection) => void
   onCreateThemeClick: () => void
   onCreateStandaloneTopicClick: () => void
@@ -85,13 +87,13 @@ interface WorkspaceSidebarProps {
     position: number,
   ) => Promise<void>
   onGroupTopicsIntoTheme: (request: GroupTopicsRequest) => Promise<void>
-  canRefreshAll: boolean
-  refreshableCount: number
-  isAnyRefreshRunning: boolean
-  isRefreshingAll: boolean
-  batchProgress: BatchRefreshProgress | null
-  onRefreshAll: () => void
-  onCancelRefreshAll: () => void
+  canRefreshAll?: boolean
+  refreshableCount?: number
+  isAnyRefreshRunning?: boolean
+  isRefreshingAll?: boolean
+  batchProgress?: BatchRefreshProgress | null
+  onRefreshAll?: () => void
+  onCancelRefreshAll?: () => void
   isReordering: boolean
 }
 
@@ -99,9 +101,11 @@ export function WorkspaceSidebar({
   themes,
   standaloneTopics,
   selection,
-  collapsed,
-  mobileOpen,
+  embedded = false,
+  collapsed = false,
+  mobileOpen = false,
   onCloseMobile,
+  onCloseDrawer,
   onSelect,
   onCreateThemeClick,
   onCreateStandaloneTopicClick,
@@ -111,15 +115,19 @@ export function WorkspaceSidebar({
   onReorderThemesByDrop,
   onMoveTopicByDrop,
   onGroupTopicsIntoTheme,
-  canRefreshAll,
-  refreshableCount,
-  isAnyRefreshRunning,
-  isRefreshingAll,
-  batchProgress,
+  canRefreshAll = false,
+  refreshableCount = 0,
+  isAnyRefreshRunning = false,
+  isRefreshingAll = false,
+  batchProgress = null,
   onRefreshAll,
   onCancelRefreshAll,
   isReordering,
 }: WorkspaceSidebarProps) {
+  const closeOverlay = () => {
+    onCloseDrawer?.()
+    onCloseMobile?.()
+  }
   // Store collapsed theme IDs so themes are expanded by default.
   const [collapsedThemes, setCollapsedThemes] = useState<Set<number>>(loadCollapsedThemeIds)
 
@@ -182,7 +190,7 @@ export function WorkspaceSidebar({
         return
       }
       if (mobileOpen) {
-        onCloseMobile()
+        onCloseMobile?.()
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -269,7 +277,7 @@ export function WorkspaceSidebar({
       await onCreateSubtopicInline(themeId, trimmed)
       setInlineSubtopicName('')
       setInlineSubtopicThemeId(null)
-      onCloseMobile()
+      closeOverlay()
     } finally {
       setCreatingInlineSubtopic(false)
     }
@@ -277,7 +285,7 @@ export function WorkspaceSidebar({
 
   const handleSelectAndCloseMobile = (next: WorkspaceSelection) => {
     onSelect(next)
-    onCloseMobile()
+    closeOverlay()
   }
 
   const canDrag = !isReordering && !creatingInlineSubtopic && pendingGroup === null
@@ -325,7 +333,7 @@ export function WorkspaceSidebar({
         movedTopicId: pendingGroup.movedTopic.id,
       })
       setPendingGroup(null)
-      onCloseMobile()
+      closeOverlay()
     } finally {
       setSubmittingGroup(false)
     }
@@ -513,7 +521,7 @@ export function WorkspaceSidebar({
           <span className="font-editorial text-lg font-semibold">Rubriques</span>
           <button
             type="button"
-            onClick={onCloseMobile}
+            onClick={closeOverlay}
             aria-label="Fermer le menu des rubriques"
             className="rounded-lg border p-1.5 cursor-pointer"
             style={{ borderColor: 'var(--border-rule)', color: 'var(--ink-muted)' }}
@@ -529,11 +537,11 @@ export function WorkspaceSidebar({
           type="button"
           onClick={() => {
             onCreateThemeClick()
-            onCloseMobile()
+            closeOverlay()
           }}
-          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed px-3 py-1.5 text-xs font-medium transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed px-3 py-1.5 text-xs font-semibold transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
           style={{
-            borderColor: 'var(--border-rule)',
+            borderColor: 'var(--border-strong)',
             color: 'var(--ink-secondary)',
             backgroundColor: 'var(--bg-surface)',
           }}
@@ -542,46 +550,48 @@ export function WorkspaceSidebar({
           <span>Nouveau thème</span>
         </button>
 
-        {isRefreshingAll && batchProgress ? (
-          <button
-            type="button"
-            onClick={onCancelRefreshAll}
-            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer"
-            style={{
-              borderColor: 'var(--accent)',
-              color: 'var(--accent)',
-              backgroundColor: 'var(--accent-soft)',
-            }}
-          >
-            <span>
-              Annuler ({batchProgress.current}/{batchProgress.total})
-            </span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => {
-              onRefreshAll()
-              onCloseMobile()
-            }}
-            disabled={!canRefreshAll || isAnyRefreshRunning}
-            title={
-              !canRefreshAll
-                ? 'Ajoutez au moins une source avant de tout actualiser'
-                : isAnyRefreshRunning
-                  ? 'Une actualisation est déjà en cours'
-                  : `Actualiser séquentiellement ${refreshableCount} rubrique(s)`
-            }
-            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-opacity hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
-            style={{
-              borderColor: 'var(--border-rule)',
-              backgroundColor: 'var(--bg-surface)',
-              color: 'var(--ink-primary)',
-            }}
-          >
-            <RefreshIcon className="h-3.5 w-3.5" />
-            <span>Tout actualiser</span>
-          </button>
+        {!embedded && onRefreshAll && onCancelRefreshAll && (
+          isRefreshingAll && batchProgress ? (
+            <button
+              type="button"
+              onClick={onCancelRefreshAll}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer"
+              style={{
+                borderColor: 'var(--accent)',
+                color: 'var(--accent)',
+                backgroundColor: 'var(--accent-soft)',
+              }}
+            >
+              <span>
+                Annuler ({batchProgress.current}/{batchProgress.total})
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                onRefreshAll()
+                closeOverlay()
+              }}
+              disabled={!canRefreshAll || isAnyRefreshRunning}
+              title={
+                !canRefreshAll
+                  ? 'Ajoutez au moins une source avant de tout actualiser'
+                  : isAnyRefreshRunning
+                    ? 'Une actualisation est déjà en cours'
+                    : `Actualiser séquentiellement ${refreshableCount} rubrique(s)`
+              }
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-opacity hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+              style={{
+                borderColor: 'var(--border-rule)',
+                backgroundColor: 'var(--bg-surface)',
+                color: 'var(--ink-primary)',
+              }}
+            >
+              <RefreshIcon className="h-3.5 w-3.5" />
+              <span>Tout actualiser</span>
+            </button>
+          )
         )}
       </div>
 
@@ -960,8 +970,7 @@ export function WorkspaceSidebar({
                                   disabled={
                                     creatingInlineSubtopic || !inlineSubtopicName.trim()
                                   }
-                                  className="rounded px-2.5 py-0.5 text-[11px] font-medium text-white disabled:opacity-50 cursor-pointer"
-                                  style={{ backgroundColor: 'var(--accent)' }}
+                                  className="kiosque-cta rounded px-2.5 py-0.5 text-[11px] font-bold disabled:opacity-50 cursor-pointer"
                                 >
                                   {creatingInlineSubtopic ? 'Ajout…' : 'Ajouter'}
                                 </button>
@@ -1166,7 +1175,7 @@ export function WorkspaceSidebar({
             type="button"
             onClick={() => {
               onCreateStandaloneTopicClick()
-              onCloseMobile()
+              closeOverlay()
             }}
             className="inline-flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs transition-colors hover:text-[var(--accent)] cursor-pointer"
             style={{ color: 'var(--ink-muted)' }}
@@ -1186,43 +1195,49 @@ export function WorkspaceSidebar({
 
   return (
     <>
-      {/* Desktop collapsible sidebar */}
-      {!collapsed && (
-        <aside
-          aria-label="Navigation des thèmes et sujets"
-          className="hidden w-64 shrink-0 border-r pr-4 lg:block"
-          style={{ borderColor: 'var(--border-rule)' }}
-        >
-          <div className="sticky top-6 max-h-[calc(100vh-3rem)] overflow-y-auto">
-            {renderSidebarBody(false)}
-          </div>
-        </aside>
-      )}
+      {embedded ? (
+        <div className="flex h-full flex-col">{renderSidebarBody(false)}</div>
+      ) : (
+        <>
+          {/* Desktop collapsible sidebar */}
+          {!collapsed && (
+            <aside
+              aria-label="Navigation des thèmes et sujets"
+              className="hidden w-64 shrink-0 border-r pr-4 lg:block"
+              style={{ borderColor: 'var(--border-rule)' }}
+            >
+              <div className="sticky top-6 max-h-[calc(100vh-3rem)] overflow-y-auto">
+                {renderSidebarBody(false)}
+              </div>
+            </aside>
+          )}
 
-      {/* Mobile slide-over drawer */}
-      {mobileOpen && (
-        <div
-          className="fixed inset-0 z-40 flex lg:hidden"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Rubriques de veille"
-        >
-          <button
-            type="button"
-            aria-label="Fermer le panneau latéral"
-            onClick={onCloseMobile}
-            className="fixed inset-0 bg-black/35 backdrop-blur-[1px]"
-          />
-          <aside
-            className="relative z-10 flex h-full w-72 max-w-[85vw] flex-col border-r p-4 shadow-xl"
-            style={{
-              borderColor: 'var(--border-rule)',
-              backgroundColor: 'var(--bg-paper)',
-            }}
-          >
-            {renderSidebarBody(true)}
-          </aside>
-        </div>
+          {/* Mobile slide-over drawer */}
+          {mobileOpen && (
+            <div
+              className="fixed inset-0 z-40 flex lg:hidden"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Rubriques de veille"
+            >
+              <button
+                type="button"
+                aria-label="Fermer le panneau latéral"
+                onClick={closeOverlay}
+                className="fixed inset-0 bg-black/35 backdrop-blur-[1px]"
+              />
+              <aside
+                className="relative z-10 flex h-full w-72 max-w-[85vw] flex-col border-r p-4 shadow-xl"
+                style={{
+                  borderColor: 'var(--border-rule)',
+                  backgroundColor: 'var(--bg-paper)',
+                }}
+              >
+                {renderSidebarBody(true)}
+              </aside>
+            </div>
+          )}
+        </>
       )}
 
       {/* Grouping modal when dropping a standalone topic onto another standalone topic */}
@@ -1324,8 +1339,7 @@ export function WorkspaceSidebar({
               <button
                 type="submit"
                 disabled={submittingGroup || !groupThemeName.trim()}
-                className="rounded-lg px-4 py-2 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
-                style={{ backgroundColor: 'var(--accent)' }}
+                className="kiosque-cta rounded-lg px-4 py-2 text-xs font-bold disabled:opacity-50 cursor-pointer"
               >
                 {submittingGroup ? 'Création…' : 'Créer le thème'}
               </button>

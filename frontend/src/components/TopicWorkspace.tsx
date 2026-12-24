@@ -21,6 +21,8 @@ import {
   runSequentialTopicRefresh,
   type BatchRefreshProgress,
 } from '../lib/batchRefresh'
+import type { CommandActionId } from '../lib/commandPalette'
+import { formatShortDate } from '../lib/security'
 import { streamBriefingRefresh } from '../lib/sse'
 import type { SlideDirection, ThemePageEntry } from '../lib/themePagination'
 import {
@@ -51,12 +53,16 @@ import type {
   TopicRead,
 } from '../types/api'
 import { BriefingView } from './BriefingView'
+import { CommandPalette } from './CommandPalette'
 import { HistoryPanel } from './HistoryPanel'
-import { FolderIcon, GlobeIcon, HistoryIcon, PlusIcon, RefreshIcon, TrashIcon } from './Icons'
+import { HistoryIcon, PlusIcon, RefreshIcon, SlidersIcon } from './Icons'
 import { RefreshProgress } from './RefreshProgress'
+import { SlideOverDrawer } from './SlideOverDrawer'
 import { SourcesPanel } from './SourcesPanel'
 import { ThemeView, type SectionRefreshFeedback } from './ThemeView'
+import { TopicConfigPopover } from './TopicConfigPopover'
 import { WorkspaceSidebar, type GroupTopicsRequest } from './WorkspaceSidebar'
+import { WorkspaceTopNav } from './WorkspaceTopNav'
 
 export { ACTIVE_TOPIC_STORAGE_KEY }
 
@@ -67,9 +73,10 @@ interface TopicWorkspaceProps {
   initialThemeId?: number | null
   initialNotice?: string | null
   onConsumeInitialSelection?: () => void
-  sidebarCollapsed?: boolean
-  mobileSidebarOpen?: boolean
-  onCloseMobileSidebar?: () => void
+  colorMode: 'light' | 'dark'
+  onToggleColorMode: () => void
+  activeModelId: string | null
+  onOpenModels: () => void
 }
 
 function buildFallbackThemeDetail(theme: ThemeRead): ThemeDetailRead {
@@ -95,9 +102,10 @@ export function TopicWorkspace({
   initialThemeId = null,
   initialNotice = null,
   onConsumeInitialSelection,
-  sidebarCollapsed = false,
-  mobileSidebarOpen = false,
-  onCloseMobileSidebar,
+  colorMode,
+  onToggleColorMode,
+  activeModelId,
+  onOpenModels,
 }: TopicWorkspaceProps) {
   const [themes, setThemes] = useState<ThemeRead[]>([])
   const [topics, setTopics] = useState<TopicRead[]>([])
@@ -133,17 +141,16 @@ export function TopicWorkspace({
   const [newTopicPublic, setNewTopicPublic] = useState(false)
   const [creatingTopic, setCreatingTopic] = useState(false)
 
-  // Topic rename / delete / settings state
-  const [isRenamingTopic, setIsRenamingTopic] = useState(false)
-  const [renameTopicValue, setRenameTopicValue] = useState('')
-  const [isEditingEditorialFocus, setIsEditingEditorialFocus] = useState(false)
-  const [editorialFocusValue, setEditorialFocusValue] = useState('')
-  const [confirmingDeleteTopic, setConfirmingDeleteTopic] = useState(false)
+  // Topic settings & UI drawers / overlays
+  const [topicConfigOpen, setTopicConfigOpen] = useState(false)
   const [copiedPublicUrl, setCopiedPublicUrl] = useState(false)
   const [updatingTopicMeta, setUpdatingTopicMeta] = useState(false)
   const [updatingThemeMeta, setUpdatingThemeMeta] = useState(false)
 
-  // Drawers (topic focus view)
+  // Drawers & Command Palette
+  const [sommaireOpen, setSommaireOpen] = useState(false)
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  const [refreshDetailsOpen, setRefreshDetailsOpen] = useState(false)
   const [showSources, setShowSources] = useState(false)
   const [showHistory, setShowHistory] = useState(false)
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0)
@@ -349,9 +356,7 @@ export function TopicWorkspace({
       }
       setErrorEvent(null)
     }
-    setIsRenamingTopic(false)
-    setIsEditingEditorialFocus(false)
-    setConfirmingDeleteTopic(false)
+    setTopicConfigOpen(false)
     setCopiedPublicUrl(false)
 
     if (selectedTopicId !== null) {
@@ -391,6 +396,18 @@ export function TopicWorkspace({
       streamAbortRef.current?.abort()
       batchAbortRef.current?.abort()
     }
+  }, [])
+
+  // Global ⌘K / Ctrl+K shortcut for Command Palette
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setCommandPaletteOpen((prev) => !prev)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
   const openNewThemeForm = () => {
@@ -679,20 +696,21 @@ export function TopicWorkspace({
     }
   }
 
-  const handleRenameTopicSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
+  const handleRenameTopic = async (newName: string) => {
     if (!topicDetail) return
-    const trimmed = renameTopicValue.trim()
+    const trimmed = newName.trim()
     if (!trimmed) return
 
+    setUpdatingTopicMeta(true)
     setGlobalError(null)
     try {
       const updated = await updateTopic(topicDetail.id, { name: trimmed })
       setTopicDetail((prev) => (prev ? { ...prev, name: updated.name, slug: updated.slug } : prev))
       await refreshWorkspaceLists({ kind: 'topic', id: updated.id })
-      setIsRenamingTopic(false)
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : 'Impossible de renommer ce sujet.')
+    } finally {
+      setUpdatingTopicMeta(false)
     }
   }
 
@@ -770,7 +788,6 @@ export function TopicWorkspace({
       setTopicDetail((prev) =>
         prev ? { ...prev, editorial_focus: updated.editorial_focus } : prev,
       )
-      setIsEditingEditorialFocus(false)
       await refreshWorkspaceLists({ kind: 'topic', id: updated.id })
     } catch (err) {
       setGlobalError(
@@ -781,12 +798,6 @@ export function TopicWorkspace({
     }
   }
 
-  const handleEditorialFocusSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    const cleaned = editorialFocusValue.trim()
-    await handleSaveEditorialFocus(cleaned || null)
-  }
-
   const handleDeleteTopic = async () => {
     if (!topicDetail || streamingTopicId !== null || isBatchRefreshingRef.current) return
     setGlobalError(null)
@@ -794,7 +805,6 @@ export function TopicWorkspace({
       const deletingId = topicDetail.id
       const parentThemeId = topicDetail.theme_id
       await deleteTopic(deletingId)
-      setConfirmingDeleteTopic(false)
       await refreshWorkspaceLists(
         parentThemeId !== null ? { kind: 'theme', id: parentThemeId } : null,
       )
@@ -1197,43 +1207,100 @@ export function TopicWorkspace({
       ? themeTransition
       : null
 
+  const activeStreamTopicName =
+    streamingTopicId !== null
+      ? (allOrderedTopics.find((t) => t.id === streamingTopicId)?.name ?? null)
+      : null
+  const hasRefreshDetails = isAnyRefreshRunning && (statusEvent !== null || sourceEvents.length > 0)
+
+  const handleCancelAnyRefresh = () => {
+    if (isBatchRefreshing) {
+      handleCancelBatchRefresh()
+    } else if (streamingTopicId !== null) {
+      cancelActiveStream(false)
+    }
+  }
+
+  const handleCommandAction = (actionId: CommandActionId) => {
+    switch (actionId) {
+      case 'refresh-all':
+        void handleRefreshAll()
+        break
+      case 'new-theme':
+        openNewThemeForm()
+        break
+      case 'new-topic':
+        openNewTopicForm(null)
+        break
+      case 'open-drawer':
+        setSommaireOpen(true)
+        break
+      case 'open-models':
+        onOpenModels()
+        break
+      case 'toggle-color-mode':
+        onToggleColorMode()
+        break
+    }
+  }
+
   return (
-    <div className="flex items-start gap-6 lg:gap-8">
-      <WorkspaceSidebar
+    <div>
+      <WorkspaceTopNav
         themes={themes}
         standaloneTopics={standaloneTopics}
         selection={selection}
-        collapsed={sidebarCollapsed}
-        mobileOpen={mobileSidebarOpen}
-        onCloseMobile={() => onCloseMobileSidebar?.()}
-        onSelect={selectWorkspaceItem}
-        onCreateThemeClick={openNewThemeForm}
-        onCreateStandaloneTopicClick={() => openNewTopicForm(null)}
-        onCreateSubtopicInline={handleCreateSubtopicInline}
-        onMoveTheme={handleMoveTheme}
-        onMoveTopic={handleMoveTopic}
-        onReorderThemesByDrop={handleReorderThemesByDrop}
-        onMoveTopicByDrop={handleMoveTopicByDrop}
-        onGroupTopicsIntoTheme={handleGroupTopicsIntoTheme}
+        activeTopicParentThemeId={topicDetail?.theme_id ?? null}
+        colorMode={colorMode}
+        activeModelId={activeModelId}
         canRefreshAll={!loadingWorkspace && refreshableTopics.length > 0}
-        refreshableCount={refreshableTopics.length}
         isAnyRefreshRunning={isAnyRefreshRunning}
-        isRefreshingAll={isBatchRefreshing}
+        isBatchRefreshing={isBatchRefreshing}
         batchProgress={batchProgress}
+        activeStreamLabel={activeStreamTopicName}
+        refreshDetailsOpen={refreshDetailsOpen}
+        hasRefreshDetails={hasRefreshDetails}
+        onSelect={(next) => {
+          setShowSources(false)
+          setShowHistory(false)
+          selectWorkspaceItem(next)
+        }}
+        onOpenDrawer={() => setSommaireOpen(true)}
+        onCreateTheme={openNewThemeForm}
+        onCreateStandaloneTopic={() => openNewTopicForm(null)}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        onOpenModels={onOpenModels}
+        onToggleColorMode={onToggleColorMode}
         onRefreshAll={handleRefreshAll}
-        onCancelRefreshAll={handleCancelBatchRefresh}
-        isReordering={isReordering}
+        onCancelRefresh={handleCancelAnyRefresh}
+        onToggleRefreshDetails={() => setRefreshDetailsOpen((prev) => !prev)}
       />
 
-      <div className="mx-auto min-w-0 max-w-3xl flex-1">
+      {isAnyRefreshRunning && refreshDetailsOpen && (
+        <RefreshProgress
+          variant="strip"
+          isStreaming={streamingTopicId !== null}
+          statusEvent={statusEvent}
+          sourceEvents={sourceEvents}
+          noticeMessage={null}
+          errorEvent={null}
+          batchProgress={batchProgress}
+          batchLabel={batchLabel}
+          onCancelBatch={handleCancelAnyRefresh}
+          onDismissNotice={() => setRefreshDetailsOpen(false)}
+        />
+      )}
+
+      <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
         {/* New theme inline form */}
         {showNewThemeForm && (
           <form
             onSubmit={handleCreateTheme}
-            className="mb-6 flex flex-wrap items-end gap-3 rounded-xl border p-4"
+            className="kiosque-pop mb-6 flex flex-wrap items-end gap-3 rounded-xl border p-4"
             style={{
-              borderColor: 'var(--border-rule)',
+              borderColor: 'var(--border-strong)',
               backgroundColor: 'var(--bg-surface)',
+              boxShadow: 'var(--card-shadow)',
             }}
           >
             <div className="min-w-[220px] flex-1">
@@ -1276,16 +1343,15 @@ export function TopicWorkspace({
               <button
                 type="submit"
                 disabled={creatingTheme}
-                className="rounded-lg px-4 py-2 text-sm font-medium text-white disabled:opacity-50 cursor-pointer"
-                style={{ backgroundColor: 'var(--accent)' }}
+                className="kiosque-cta rounded-lg px-4 py-2 text-xs font-bold disabled:opacity-50 cursor-pointer"
               >
                 {creatingTheme ? 'Création…' : 'Créer le thème'}
               </button>
               <button
                 type="button"
                 onClick={() => setShowNewThemeForm(false)}
-                className="rounded-lg border px-3 py-2 text-sm cursor-pointer"
-                style={{ borderColor: 'var(--border-rule)', color: 'var(--ink-muted)' }}
+                className="rounded-lg border px-3 py-2 text-xs cursor-pointer"
+                style={{ borderColor: 'var(--border-strong)', color: 'var(--ink-muted)' }}
               >
                 Annuler
               </button>
@@ -1297,10 +1363,11 @@ export function TopicWorkspace({
         {showNewTopicForm && (
           <form
             onSubmit={handleCreateTopic}
-            className="mb-6 space-y-3 rounded-xl border p-4"
+            className="kiosque-pop mb-6 space-y-3 rounded-xl border p-4"
             style={{
-              borderColor: 'var(--border-rule)',
+              borderColor: 'var(--border-strong)',
               backgroundColor: 'var(--bg-surface)',
+              boxShadow: 'var(--card-shadow)',
             }}
           >
             <div className="flex flex-wrap items-end gap-3">
@@ -1423,16 +1490,15 @@ export function TopicWorkspace({
                 <button
                   type="submit"
                   disabled={creatingTopic}
-                  className="rounded-lg px-4 py-2 text-sm font-medium text-white disabled:opacity-50 cursor-pointer"
-                  style={{ backgroundColor: 'var(--accent)' }}
+                  className="kiosque-cta rounded-lg px-4 py-2 text-xs font-bold disabled:opacity-50 cursor-pointer"
                 >
                   {creatingTopic ? 'Création…' : 'Créer'}
                 </button>
                 <button
                   type="button"
                   onClick={() => setShowNewTopicForm(false)}
-                  className="rounded-lg border px-3 py-2 text-sm cursor-pointer"
-                  style={{ borderColor: 'var(--border-rule)', color: 'var(--ink-muted)' }}
+                  className="rounded-lg border px-3 py-2 text-xs cursor-pointer"
+                  style={{ borderColor: 'var(--border-strong)', color: 'var(--ink-muted)' }}
                 >
                   Annuler
                 </button>
@@ -1445,9 +1511,9 @@ export function TopicWorkspace({
           <div
             className="mb-6 rounded-xl border px-4 py-3 text-sm"
             style={{
-              borderColor: 'var(--accent)',
-              backgroundColor: 'var(--accent-soft)',
-              color: 'var(--accent)',
+              borderColor: 'var(--danger)',
+              backgroundColor: 'var(--danger-soft)',
+              color: 'var(--danger)',
             }}
           >
             {globalError}
@@ -1455,33 +1521,32 @@ export function TopicWorkspace({
         )}
 
         {loadingWorkspace && (
-          <div className="py-12 text-center text-sm" style={{ color: 'var(--ink-muted)' }}>
-            Chargement de vos rubriques…
+          <div className="py-16 text-center text-sm" style={{ color: 'var(--ink-muted)' }}>
+            Chargement de votre kiosque…
           </div>
         )}
 
         {!loadingWorkspace && isEmptyWorkspace && (
           <div
-            className="rounded-xl border px-6 py-14 text-center"
+            className="rounded-xl border border-dashed px-6 py-14 text-center"
             style={{
-              borderColor: 'var(--border-rule)',
+              borderColor: 'var(--border-strong)',
               backgroundColor: 'var(--bg-surface)',
             }}
           >
-            <p className="font-editorial text-2xl font-semibold">Bienvenue dans votre journal</p>
+            <p className="font-display text-2xl font-bold">Bienvenue dans votre kiosque</p>
             <p
               className="mx-auto mt-2 max-w-md text-sm leading-relaxed"
               style={{ color: 'var(--ink-muted)' }}
             >
-              Créez un thème pour regrouper plusieurs sous-thèmes (ex. Actualité politique →
+              Créez un thème pour composer une Une Bento multi-rubriques (ex. Actualités →
               Nationale, Internationale), ou démarrez avec un sujet indépendant.
             </p>
             <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
               <button
                 type="button"
                 onClick={openNewThemeForm}
-                className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-sm font-medium text-white cursor-pointer"
-                style={{ backgroundColor: 'var(--accent)' }}
+                className="kiosque-cta inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-bold cursor-pointer"
               >
                 <PlusIcon className="h-4 w-4" />
                 <span>Créer un thème</span>
@@ -1489,9 +1554,9 @@ export function TopicWorkspace({
               <button
                 type="button"
                 onClick={() => openNewTopicForm(null)}
-                className="inline-flex items-center gap-1.5 rounded-lg border px-4 py-2 text-sm font-medium cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg border px-4 py-2 text-xs font-semibold cursor-pointer"
                 style={{
-                  borderColor: 'var(--border-rule)',
+                  borderColor: 'var(--border-strong)',
                   backgroundColor: 'var(--bg-paper)',
                   color: 'var(--ink-primary)',
                 }}
@@ -1538,6 +1603,7 @@ export function TopicWorkspace({
             onDeleteTheme={handleDeleteTheme}
             onAddSubtopic={() => openNewTopicForm(displayedThemeDetail.id)}
             onOpenSubtopic={handleOpenSubtopic}
+            onOpenOrganizer={() => setSommaireOpen(true)}
             onRefreshTheme={handleRefreshTheme}
             onCancelBatch={handleCancelBatchRefresh}
             onRefreshSection={(topicId) => {
@@ -1568,354 +1634,90 @@ export function TopicWorkspace({
         {/* Subtopic / Standalone Topic Focus View */}
         {!loadingWorkspace && selectedTopicId !== null && topicDetail && (
           <div>
-            {parentThemeOfTopic && (
-              <div
-                className="mb-3 flex items-center gap-1.5 text-xs"
-                style={{ color: 'var(--ink-muted)' }}
-              >
-                <button
-                  type="button"
-                  onClick={() => selectWorkspaceItem({ kind: 'theme', id: parentThemeOfTopic.id })}
-                  className="inline-flex items-center gap-1 underline-offset-4 hover:text-[var(--accent)] hover:underline cursor-pointer"
-                >
-                  <FolderIcon className="h-3.5 w-3.5" />
-                  <span>{parentThemeOfTopic.name}</span>
-                </button>
-                <span>/</span>
-                <span style={{ color: 'var(--ink-secondary)' }}>{topicDetail.name}</span>
-              </div>
-            )}
-
-            {/* Active Topic Header & Action Toolbar */}
-            <header className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+            <header className="relative mb-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
               <div className="min-w-0 flex-1">
-                {isRenamingTopic ? (
-                  <form
-                    onSubmit={handleRenameTopicSubmit}
-                    className="flex flex-wrap items-center gap-2"
-                  >
-                    <input
-                      type="text"
-                      required
-                      autoFocus
-                      maxLength={120}
-                      value={renameTopicValue}
-                      onChange={(e) => setRenameTopicValue(e.target.value)}
-                      className="font-editorial rounded-lg border px-3 py-1.5 text-xl font-semibold outline-none"
+                <div className="mb-1.5 flex flex-wrap items-center gap-2 font-mono text-[10.5px] uppercase tracking-wider">
+                  {parentThemeOfTopic ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        selectWorkspaceItem({ kind: 'theme', id: parentThemeOfTopic.id })
+                      }
+                      className="rounded border px-2 py-0.5 font-semibold transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
                       style={{
-                        borderColor: 'var(--border-rule)',
-                        backgroundColor: 'var(--bg-surface)',
+                        backgroundColor: 'var(--bg-subtle)',
+                        borderColor: 'var(--border-strong)',
                         color: 'var(--ink-primary)',
                       }}
-                    />
-                    <button
-                      type="submit"
-                      className="rounded-lg px-3 py-1.5 text-xs font-medium text-white cursor-pointer"
-                      style={{ backgroundColor: 'var(--accent)' }}
                     >
-                      Enregistrer
+                      ← {parentThemeOfTopic.name}
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setIsRenamingTopic(false)}
-                      className="rounded-lg border px-3 py-1.5 text-xs cursor-pointer"
-                      style={{ borderColor: 'var(--border-rule)', color: 'var(--ink-muted)' }}
-                    >
-                      Annuler
-                    </button>
-                  </form>
-                ) : (
-                  <div className="flex flex-wrap items-baseline gap-3">
-                    <h1 className="font-editorial text-3xl font-bold tracking-tight sm:text-4xl">
-                      {topicDetail.name}
-                    </h1>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRenameTopicValue(topicDetail.name)
-                        setIsRenamingTopic(true)
+                  ) : (
+                    <span
+                      className="rounded border px-1.5 py-0.5 font-semibold"
+                      style={{
+                        backgroundColor: 'var(--bg-subtle)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--ink-primary)',
                       }}
-                      className="text-xs underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
-                      style={{ color: 'var(--ink-muted)' }}
                     >
-                      Renommer
-                    </button>
-                  </div>
-                )}
+                      Sujet
+                    </span>
+                  )}
 
-                <div
-                  className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs"
-                  style={{ color: 'var(--ink-muted)' }}
-                >
+                  {/* Clickable whisper-quiet settings summary */}
                   <button
                     type="button"
-                    onClick={handleToggleTopicPublic}
-                    className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 transition-colors cursor-pointer"
-                    style={{
-                      borderColor: topicDetail.is_public
-                        ? 'var(--accent)'
-                        : 'var(--border-rule)',
-                      backgroundColor: topicDetail.is_public
-                        ? 'var(--accent-soft)'
-                        : 'transparent',
-                      color: topicDetail.is_public ? 'var(--accent)' : 'var(--ink-muted)',
-                    }}
+                    onClick={() => setTopicConfigOpen((prev) => !prev)}
+                    title="Cliquer pour modifier les paramètres du sujet"
+                    className="group inline-flex flex-wrap items-center gap-1.5 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
+                    style={{ color: 'var(--ink-muted)' }}
                   >
-                    <GlobeIcon className="h-3 w-3" />
-                    <span>{topicDetail.is_public ? 'Public (lecture seule)' : 'Privé'}</span>
-                  </button>
-
-                  {topicDetail.is_public &&
-                    (parentThemeOfTopic && !parentThemeOfTopic.is_public ? (
-                      <span>
-                        Masqué publiquement tant que le thème « {parentThemeOfTopic.name} » est privé
-                      </span>
-                    ) : (
+                    {activeBriefing && (
                       <>
-                        <button
-                          type="button"
-                          onClick={() => onOpenPublicSlug(topicDetail.slug)}
-                          className="underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
-                        >
-                          Aperçu /p/{topicDetail.slug}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleCopyPublicUrl}
-                          className="underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
-                        >
-                          {copiedPublicUrl ? 'Lien copié' : 'Copier le lien'}
-                        </button>
+                        <span>{formatShortDate(activeBriefing.created_at)}</span>
+                        <span>·</span>
+                        <span>{activeBriefing.reading_time_min} min</span>
+                        <span>·</span>
                       </>
-                    ))}
+                    )}
+                    <span>{topicDetail.max_cards <= 3 ? 'Concis' : 'Standard'}</span>
+                    <span>·</span>
+                    <span>{(topicDetail.language ?? 'fr').toUpperCase()}</span>
+                    <span>·</span>
+                    <span>{topicDetail.is_public ? 'Public' : 'Privé'}</span>
+                    {topicDetail.editorial_focus && (
+                      <>
+                        <span>·</span>
+                        <span style={{ color: 'var(--accent)' }}>Consigne</span>
+                      </>
+                    )}
+                    <span
+                      className="ml-1 font-sans text-[11px] font-semibold opacity-0 transition-opacity group-hover:opacity-100"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      Modifier ▾
+                    </span>
+                  </button>
                 </div>
 
-                {/* Theme attachment + card density controls */}
-                <div
-                  className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs"
-                  style={{ color: 'var(--ink-muted)' }}
-                >
-                  {themes.length > 0 && (
-                    <label className="inline-flex items-center gap-1.5">
-                      <span>Thème :</span>
-                      <select
-                        aria-label="Thème parent du sujet"
-                        disabled={updatingTopicMeta}
-                        value={topicDetail.theme_id === null ? '' : String(topicDetail.theme_id)}
-                        onChange={(e) =>
-                          handleChangeTopicTheme(e.target.value ? Number(e.target.value) : null)
-                        }
-                        className="rounded-md border px-2 py-1 text-xs outline-none"
-                        style={{
-                          borderColor: 'var(--border-rule)',
-                          backgroundColor: 'var(--bg-surface)',
-                          color: 'var(--ink-primary)',
-                        }}
-                      >
-                        <option value="">Sans thème</option>
-                        {themes.map((theme) => (
-                          <option key={theme.id} value={String(theme.id)}>
-                            {theme.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
-
-                  <div className="inline-flex items-center gap-1.5">
-                    <span>Densité :</span>
-                    <div
-                      className="inline-flex rounded-md border p-0.5"
-                      style={{
-                        borderColor: 'var(--border-rule)',
-                        backgroundColor: 'var(--bg-surface)',
-                      }}
-                    >
-                      <button
-                        type="button"
-                        disabled={updatingTopicMeta}
-                        onClick={() => handleChangeTopicMaxCards(3)}
-                        aria-pressed={topicDetail.max_cards <= 3}
-                        className="rounded px-2 py-0.5 font-medium transition-colors cursor-pointer"
-                        style={{
-                          backgroundColor:
-                            topicDetail.max_cards <= 3 ? 'var(--accent-soft)' : 'transparent',
-                          color:
-                            topicDetail.max_cards <= 3 ? 'var(--accent)' : 'var(--ink-muted)',
-                        }}
-                      >
-                        Concis (1–3)
-                      </button>
-                      <button
-                        type="button"
-                        disabled={updatingTopicMeta}
-                        onClick={() => handleChangeTopicMaxCards(5)}
-                        aria-pressed={topicDetail.max_cards > 3}
-                        className="rounded px-2 py-0.5 font-medium transition-colors cursor-pointer"
-                        style={{
-                          backgroundColor:
-                            topicDetail.max_cards > 3 ? 'var(--accent-soft)' : 'transparent',
-                          color:
-                            topicDetail.max_cards > 3 ? 'var(--accent)' : 'var(--ink-muted)',
-                        }}
-                      >
-                        Standard (1–5)
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="inline-flex items-center gap-1.5">
-                    <span>Langue :</span>
-                    <div
-                      role="group"
-                      aria-label="Langue de synthèse du sujet"
-                      className="inline-flex rounded-md border p-0.5"
-                      style={{
-                        borderColor: 'var(--border-rule)',
-                        backgroundColor: 'var(--bg-surface)',
-                      }}
-                    >
-                      {(['fr', 'en'] as const).map((langOption) => {
-                        const isSelected = (topicDetail.language ?? 'fr') === langOption
-                        return (
-                          <button
-                            key={langOption}
-                            type="button"
-                            disabled={updatingTopicMeta}
-                            onClick={() => handleChangeTopicLanguage(langOption)}
-                            aria-pressed={isSelected}
-                            className="rounded px-2 py-0.5 font-medium uppercase transition-colors cursor-pointer"
-                            style={{
-                              backgroundColor: isSelected ? 'var(--accent-soft)' : 'transparent',
-                              color: isSelected ? 'var(--accent)' : 'var(--ink-muted)',
-                            }}
-                          >
-                            {langOption.toUpperCase()}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Editorial focus inline control */}
-                <div className="mt-2.5 text-xs" style={{ color: 'var(--ink-muted)' }}>
-                  {isEditingEditorialFocus ? (
-                    <form
-                      onSubmit={handleEditorialFocusSubmit}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Escape' && !updatingTopicMeta) {
-                          setIsEditingEditorialFocus(false)
-                        }
-                      }}
-                      className="space-y-2 rounded-lg border p-3"
-                      style={{
-                        borderColor: 'var(--border-rule)',
-                        backgroundColor: 'var(--bg-surface)',
-                      }}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <label
-                          htmlFor="topic-editorial-focus"
-                          className="font-medium"
-                          style={{ color: 'var(--ink-secondary)' }}
-                        >
-                          Consigne éditoriale
-                        </label>
-                        <span>{editorialFocusValue.length}/300</span>
-                      </div>
-                      <textarea
-                        id="topic-editorial-focus"
-                        rows={2}
-                        autoFocus
-                        maxLength={300}
-                        value={editorialFocusValue}
-                        onChange={(e) => setEditorialFocusValue(e.target.value)}
-                        placeholder="Ex. Focus technique & business, ignorer les rumeurs ou l’actu purement tech déjà couverte ailleurs"
-                        className="w-full resize-none rounded-md border px-2.5 py-1.5 text-xs leading-relaxed outline-none focus:ring-1"
-                        style={{
-                          borderColor: 'var(--border-rule)',
-                          backgroundColor: 'var(--bg-paper)',
-                          color: 'var(--ink-primary)',
-                        }}
-                      />
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="submit"
-                          disabled={updatingTopicMeta}
-                          className="rounded-md px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
-                          style={{ backgroundColor: 'var(--accent)' }}
-                        >
-                          Enregistrer
-                        </button>
-                        {topicDetail.editorial_focus && (
-                          <button
-                            type="button"
-                            disabled={updatingTopicMeta}
-                            onClick={() => handleSaveEditorialFocus(null)}
-                            className="rounded-md border px-2.5 py-1 text-xs disabled:opacity-50 cursor-pointer"
-                            style={{
-                              borderColor: 'var(--border-rule)',
-                              color: 'var(--accent)',
-                            }}
-                          >
-                            Effacer
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={updatingTopicMeta}
-                          onClick={() => setIsEditingEditorialFocus(false)}
-                          className="rounded-md border px-2.5 py-1 text-xs disabled:opacity-50 cursor-pointer"
-                          style={{
-                            borderColor: 'var(--border-rule)',
-                            color: 'var(--ink-muted)',
-                          }}
-                        >
-                          Annuler
-                        </button>
-                      </div>
-                    </form>
-                  ) : topicDetail.editorial_focus ? (
-                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-                      <span style={{ color: 'var(--ink-secondary)' }}>
-                        Consigne : « {topicDetail.editorial_focus} »
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditorialFocusValue(topicDetail.editorial_focus ?? '')
-                          setIsEditingEditorialFocus(true)
-                        }}
-                        className="underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
-                      >
-                        Modifier
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditorialFocusValue('')
-                        setIsEditingEditorialFocus(true)
-                      }}
-                      className="underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
-                    >
-                      + Consigne éditoriale
-                    </button>
-                  )}
-                </div>
+                <h1 className="font-display text-3xl font-extrabold tracking-tight sm:text-4xl">
+                  {topicDetail.name}
+                </h1>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex shrink-0 flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowSources((prev) => !prev)}
-                  className="rounded-lg border px-3 py-2 text-xs font-medium transition-colors cursor-pointer"
+                  onClick={() => {
+                    setShowHistory(false)
+                    setShowSources(true)
+                  }}
+                  className="inline-flex h-8 items-center rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
                   style={{
-                    borderColor: showSources ? 'var(--accent)' : 'var(--border-rule)',
+                    borderColor: showSources ? 'var(--accent)' : 'var(--border-strong)',
                     backgroundColor: showSources ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                    color: showSources ? 'var(--accent)' : 'var(--ink-primary)',
+                    color: showSources ? 'var(--accent)' : 'var(--ink-secondary)',
                   }}
                 >
                   Sources ({topicDetail.sources.length})
@@ -1923,129 +1725,93 @@ export function TopicWorkspace({
 
                 <button
                   type="button"
-                  onClick={() => setShowHistory((prev) => !prev)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors cursor-pointer"
+                  onClick={() => {
+                    setShowSources(false)
+                    setShowHistory(true)
+                  }}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
                   style={{
-                    borderColor: showHistory ? 'var(--accent)' : 'var(--border-rule)',
+                    borderColor: showHistory ? 'var(--accent)' : 'var(--border-strong)',
                     backgroundColor: showHistory ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                    color: showHistory ? 'var(--accent)' : 'var(--ink-primary)',
+                    color: showHistory ? 'var(--accent)' : 'var(--ink-secondary)',
                   }}
                 >
                   <HistoryIcon className="h-3.5 w-3.5" />
                   <span>Historique</span>
                 </button>
 
-                {isStreamingFocusTopic ? (
-                  <button
-                    type="button"
-                    onClick={() => cancelActiveStream(false)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium cursor-pointer"
-                    style={{
-                      borderColor: 'var(--accent)',
-                      color: 'var(--accent)',
-                      backgroundColor: 'var(--bg-surface)',
-                    }}
-                  >
-                    <span>Arrêter</span>
-                  </button>
-                ) : (
+                <button
+                  type="button"
+                  onClick={() => setTopicConfigOpen((prev) => !prev)}
+                  aria-expanded={topicConfigOpen}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
+                  style={{
+                    borderColor: topicConfigOpen ? 'var(--accent)' : 'var(--border-strong)',
+                    backgroundColor: topicConfigOpen ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                    color: topicConfigOpen ? 'var(--accent)' : 'var(--ink-secondary)',
+                  }}
+                >
+                  <SlidersIcon className="h-3.5 w-3.5" />
+                  <span>Configurer</span>
+                </button>
+
+                {!isAnyRefreshRunning && (
                   <button
                     type="button"
                     onClick={handleRefreshBriefing}
-                    disabled={loadingBriefing || topicDetail.sources.length === 0 || isAnyRefreshRunning}
+                    disabled={loadingBriefing || topicDetail.sources.length === 0}
                     title={
-                      isAnyRefreshRunning
-                        ? 'Actualisation en cours'
-                        : topicDetail.sources.length === 0
-                          ? 'Ajoutez au moins une source avant d’actualiser'
-                          : 'Actualiser le briefing'
+                      topicDetail.sources.length === 0
+                        ? 'Ajoutez au moins une source avant d’actualiser'
+                        : 'Actualiser ce sujet'
                     }
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:opacity-45 cursor-pointer"
-                    style={{ backgroundColor: 'var(--accent)' }}
+                    className="kiosque-cta inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-bold disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
                   >
-                    <RefreshIcon className="h-3.5 w-3.5" />
+                    <RefreshIcon className="kiosque-spin h-3.5 w-3.5" />
                     <span>Actualiser</span>
                   </button>
                 )}
 
-                {confirmingDeleteTopic ? (
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={handleDeleteTopic}
-                      disabled={isAnyRefreshRunning}
-                      className="rounded-lg px-2.5 py-2 text-xs font-medium text-white disabled:opacity-45 cursor-pointer"
-                      style={{ backgroundColor: 'var(--accent)' }}
-                    >
-                      Confirmer
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmingDeleteTopic(false)}
-                      className="rounded-lg border px-2.5 py-2 text-xs cursor-pointer"
-                      style={{ borderColor: 'var(--border-rule)', color: 'var(--ink-muted)' }}
-                    >
-                      Annuler
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmingDeleteTopic(true)}
-                    disabled={isAnyRefreshRunning}
-                    title="Supprimer ce sujet"
-                    aria-label="Supprimer ce sujet"
-                    className="inline-flex items-center rounded-lg border p-2 transition-colors hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
-                    style={{ borderColor: 'var(--border-rule)', color: 'var(--ink-muted)' }}
-                  >
-                    <TrashIcon className="h-3.5 w-3.5" />
-                  </button>
-                )}
+                <TopicConfigPopover
+                  open={topicConfigOpen}
+                  onClose={() => setTopicConfigOpen(false)}
+                  topic={topicDetail}
+                  themes={themes}
+                  parentTheme={parentThemeOfTopic}
+                  updatingMeta={updatingTopicMeta}
+                  isAnyRefreshRunning={isAnyRefreshRunning}
+                  copiedPublicUrl={copiedPublicUrl}
+                  onRename={handleRenameTopic}
+                  onTogglePublic={handleToggleTopicPublic}
+                  onChangeTheme={handleChangeTopicTheme}
+                  onChangeMaxCards={handleChangeTopicMaxCards}
+                  onChangeLanguage={handleChangeTopicLanguage}
+                  onSaveEditorialFocus={handleSaveEditorialFocus}
+                  onOpenPublicSlug={onOpenPublicSlug}
+                  onCopyPublicUrl={handleCopyPublicUrl}
+                  onDelete={handleDeleteTopic}
+                />
               </div>
             </header>
 
-            {showSources && (
-              <SourcesPanel
-                topicId={topicDetail.id}
-                topicName={topicDetail.name}
-                sources={topicDetail.sources}
-                onSourcesChanged={handleSourcesChanged}
-              />
-            )}
-
-            {showHistory && (
-              <HistoryPanel
-                topicId={topicDetail.id}
-                refreshKey={historyRefreshKey}
-                selectedBriefingId={activeBriefing?.id ?? null}
-                onSelectBriefing={(edition) => {
-                  if (latestBriefing && edition.id === latestBriefing.id) {
-                    setArchivedBriefing(null)
-                  } else {
-                    setArchivedBriefing(edition)
-                  }
+            {/* Completion / Error notice (live stream progress stays in TopNav capsule) */}
+            {!isAnyRefreshRunning && (noticeMessage || errorEvent) && (
+              <RefreshProgress
+                isStreaming={false}
+                statusEvent={null}
+                sourceEvents={sourceEvents}
+                noticeMessage={noticeMessage}
+                errorEvent={errorEvent}
+                onDismissNotice={() => {
+                  setNoticeMessage(null)
+                  setErrorEvent(null)
                 }}
               />
             )}
 
-            <RefreshProgress
-              isStreaming={isStreamingFocusTopic}
-              statusEvent={statusEvent}
-              sourceEvents={sourceEvents}
-              noticeMessage={noticeMessage}
-              errorEvent={errorEvent}
-              batchProgress={batchProgress}
-              batchLabel={batchLabel}
-              onCancelBatch={handleCancelBatchRefresh}
-              onDismissNotice={() => {
-                setNoticeMessage(null)
-                setErrorEvent(null)
-              }}
-            />
-
             {loadingBriefing ? (
               <div
-                className="rounded-xl border px-6 py-12 text-center text-sm"
+                className="rounded-xl border px-6 py-14 text-center text-sm"
                 style={{
                   borderColor: 'var(--border-rule)',
                   backgroundColor: 'var(--bg-surface)',
@@ -2068,7 +1834,114 @@ export function TopicWorkspace({
             )}
           </div>
         )}
-      </div>
+      </main>
+
+      {/* Sommaire & Drag-and-Drop Organizer Drawer (closed by default) */}
+      <SlideOverDrawer
+        open={sommaireOpen}
+        onClose={() => setSommaireOpen(false)}
+        title="Sommaire & Organisation"
+        subtitle="Glissez-déposez pour réordonner thèmes et rubriques"
+        side="left"
+        widthClass="max-w-xs"
+      >
+        <WorkspaceSidebar
+          themes={themes}
+          standaloneTopics={standaloneTopics}
+          selection={selection}
+          embedded
+          onCloseDrawer={() => setSommaireOpen(false)}
+          onSelect={(next) => {
+            setShowSources(false)
+            setShowHistory(false)
+            selectWorkspaceItem(next)
+          }}
+          onCreateThemeClick={() => {
+            setSommaireOpen(false)
+            openNewThemeForm()
+          }}
+          onCreateStandaloneTopicClick={() => {
+            setSommaireOpen(false)
+            openNewTopicForm(null)
+          }}
+          onCreateSubtopicInline={handleCreateSubtopicInline}
+          onMoveTheme={handleMoveTheme}
+          onMoveTopic={handleMoveTopic}
+          onReorderThemesByDrop={handleReorderThemesByDrop}
+          onMoveTopicByDrop={handleMoveTopicByDrop}
+          onGroupTopicsIntoTheme={handleGroupTopicsIntoTheme}
+          isReordering={isReordering}
+        />
+      </SlideOverDrawer>
+
+      {/* Sources Slide-Over Drawer */}
+      <SlideOverDrawer
+        open={showSources && topicDetail !== null}
+        onClose={() => setShowSources(false)}
+        title={topicDetail ? `Sources · ${topicDetail.name}` : 'Sources'}
+        subtitle="Flux RSS/Atom, GitHub Releases et recherche assistée"
+        side="right"
+        widthClass="max-w-lg"
+      >
+        {topicDetail && (
+          <SourcesPanel
+            embedded
+            topicId={topicDetail.id}
+            topicName={topicDetail.name}
+            sources={topicDetail.sources}
+            onSourcesChanged={handleSourcesChanged}
+          />
+        )}
+      </SlideOverDrawer>
+
+      {/* History Slide-Over Drawer */}
+      <SlideOverDrawer
+        open={showHistory && topicDetail !== null}
+        onClose={() => setShowHistory(false)}
+        title={topicDetail ? `Historique · ${topicDetail.name}` : 'Historique'}
+        subtitle="Consulter les éditions précédentes"
+        side="right"
+        widthClass="max-w-md"
+      >
+        {topicDetail && (
+          <HistoryPanel
+            embedded
+            topicId={topicDetail.id}
+            refreshKey={historyRefreshKey}
+            selectedBriefingId={activeBriefing?.id ?? null}
+            onSelectBriefing={(edition) => {
+              if (latestBriefing && edition.id === latestBriefing.id) {
+                setArchivedBriefing(null)
+              } else {
+                setArchivedBriefing(edition)
+              }
+              setShowHistory(false)
+            }}
+          />
+        )}
+      </SlideOverDrawer>
+
+      {/* Command Palette (⌘K) */}
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        themes={themes}
+        standaloneTopics={standaloneTopics}
+        canRefreshAll={!loadingWorkspace && refreshableTopics.length > 0}
+        isAnyRefreshRunning={isAnyRefreshRunning}
+        colorMode={colorMode}
+        onSelectTheme={(themeId) => {
+          setShowSources(false)
+          setShowHistory(false)
+          selectWorkspaceItem({ kind: 'theme', id: themeId })
+        }}
+        onSelectTopic={(topicId) => {
+          setShowSources(false)
+          setShowHistory(false)
+          selectWorkspaceItem({ kind: 'topic', id: topicId })
+        }}
+        onRunAction={handleCommandAction}
+      />
     </div>
   )
 }

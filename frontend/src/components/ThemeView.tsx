@@ -1,10 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { BatchRefreshProgress } from '../lib/batchRefresh'
-import { formatShortDate } from '../lib/security'
+import { extractHostname, formatShortDate } from '../lib/security'
 import {
   OVERVIEW_PAGE_KEY,
-  getThemePanelId,
-  getThemeTabId,
   type SlideDirection,
   type ThemePageEntry,
 } from '../lib/themePagination'
@@ -18,12 +16,12 @@ import type {
   ThemeDetailRead,
 } from '../types/api'
 import { BriefingView } from './BriefingView'
-import { GlobeIcon, PlusIcon, RefreshIcon, TrashIcon } from './Icons'
+import { GlobeIcon, PlusIcon, RefreshIcon, SlidersIcon } from './Icons'
 import { RefreshProgress } from './RefreshProgress'
+import { ThemeConfigPopover } from './ThemeConfigPopover'
 import {
   ThemeOverviewPanel,
   ThemePageFooter,
-  ThemeRubricsNav,
   type ThemePagerSectionSummary,
 } from './ThemeEditorialPager'
 
@@ -56,6 +54,7 @@ interface ThemeViewProps {
   onDeleteTheme: (deleteSubtopics: boolean) => Promise<void>
   onAddSubtopic: () => void
   onOpenSubtopic: (topicId: number, options?: { openSources?: boolean }) => void
+  onOpenOrganizer?: () => void
   onRefreshTheme: () => void
   onCancelBatch: () => void
   onRefreshSection: (topicId: number) => void
@@ -72,17 +71,20 @@ interface ThemeViewProps {
   onNavigateNextTheme?: () => void
 }
 
+function getEditionStampNumber(): string {
+  const now = new Date()
+  const start = new Date(now.getFullYear(), 0, 0)
+  const dayOfYear = Math.floor((now.getTime() - start.getTime()) / 86400000)
+  return `N° ${String(dayOfYear).padStart(3, '0')}`
+}
+
 export function ThemeView({
   theme,
   loading,
   updatingMeta,
   isAnyRefreshRunning,
   isBatchRefreshing,
-  batchLabel,
-  batchProgress,
   streamingTopicId,
-  statusEvent,
-  sourceEvents,
   streamingCards,
   themeNoticeMessage,
   themeErrorEvent,
@@ -94,8 +96,8 @@ export function ThemeView({
   onDeleteTheme,
   onAddSubtopic,
   onOpenSubtopic,
+  onOpenOrganizer,
   onRefreshTheme,
-  onCancelBatch,
   onRefreshSection,
   onCancelSectionStream,
   onOpenPublicThemeSlug,
@@ -108,10 +110,9 @@ export function ThemeView({
   totalThemes,
   onNavigatePrevTheme,
   onNavigateNextTheme,
+  batchProgress,
 }: ThemeViewProps) {
-  const [isRenaming, setIsRenaming] = useState(false)
-  const [renameValue, setRenameValue] = useState(theme.name)
-  const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const [configOpen, setConfigOpen] = useState(false)
   const [copiedPublicUrl, setCopiedPublicUrl] = useState(false)
 
   const allSectionIds = useMemo(
@@ -129,20 +130,10 @@ export function ThemeView({
   })
   const showFooter = pagination.isPaged || prevTheme !== null || nextTheme !== null
 
-  // Reset transient inline UI states when switching themes.
   useEffect(() => {
-    setIsRenaming(false)
-    setConfirmingDelete(false)
+    setConfigOpen(false)
     setCopiedPublicUrl(false)
   }, [theme.id])
-
-  const handleRenameSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    const trimmed = renameValue.trim()
-    if (!trimmed) return
-    await onRenameTheme(trimmed)
-    setIsRenaming(false)
-  }
 
   const handleCopyPublicUrl = async () => {
     const fullUrl = `${window.location.origin}/p/theme/${theme.slug}`
@@ -160,25 +151,35 @@ export function ThemeView({
   ).length
   const hasPrivateSubtopics = theme.sections.some((section) => !section.topic.is_public)
   const activeBatchTopicId = isBatchRefreshing ? (batchProgress?.currentTopicId ?? null) : null
-  const idPrefix = `theme-${theme.id}`
+  const editionNumber = useMemo(() => getEditionStampNumber(), [])
 
   const sectionSummaries: ThemePagerSectionSummary<number>[] = useMemo(
     () =>
-      theme.sections.map((section, idx) => ({
-        key: section.topic.id,
-        numberLabel: String(idx + 1).padStart(2, '0'),
-        name: section.topic.name,
-        isPublic: section.topic.is_public,
-        readingTimeMin: section.briefing ? section.briefing.reading_time_min : null,
-        createdAt: section.briefing ? section.briefing.created_at : null,
-        overview: section.briefing ? section.briefing.overview : null,
-        isLive:
-          streamingTopicId === section.topic.id || activeBatchTopicId === section.topic.id,
-        hasError:
-          sectionFeedback !== null &&
-          sectionFeedback.topicId === section.topic.id &&
-          sectionFeedback.errorEvent !== null,
-      })),
+      theme.sections.map((section, idx) => {
+        const domainSet = new Set<string>()
+        for (const src of section.topic.sources) {
+          domainSet.add(src.title || extractHostname(src.url))
+        }
+        return {
+          key: section.topic.id,
+          numberLabel: String(idx + 1).padStart(2, '0'),
+          name: section.topic.name,
+          isPublic: section.topic.is_public,
+          readingTimeMin: section.briefing ? section.briefing.reading_time_min : null,
+          createdAt: section.briefing ? section.briefing.created_at : null,
+          overview: section.briefing ? section.briefing.overview : null,
+          topHeadlines: section.briefing
+            ? section.briefing.cards.slice(0, 3).map((c) => c.title)
+            : [],
+          sourceDomains: Array.from(domainSet),
+          isLive:
+            streamingTopicId === section.topic.id || activeBatchTopicId === section.topic.id,
+          hasError:
+            sectionFeedback !== null &&
+            sectionFeedback.topicId === section.topic.id &&
+            sectionFeedback.errorEvent !== null,
+        }
+      }),
     [theme.sections, streamingTopicId, activeBatchTopicId, sectionFeedback],
   )
 
@@ -196,10 +197,10 @@ export function ThemeView({
     return { section: theme.sections[idx], idx }
   }, [pagination.activeKey, theme.sections])
 
-  const renderSectionContent = (
-    section: ThemeDetailRead['sections'][number],
-    idx: number,
-  ) => {
+  const isOverviewPage =
+    pagination.isPaged && pagination.activeKey === OVERVIEW_PAGE_KEY
+
+  const renderSectionPage = (section: ThemeDetailRead['sections'][number], idx: number) => {
     const { topic, briefing } = section
     const isStreamingThisSection = streamingTopicId === topic.id
     const isBatchTargetSection = activeBatchTopicId === topic.id
@@ -208,96 +209,89 @@ export function ThemeView({
       sectionFeedback !== null && sectionFeedback.topicId === topic.id
 
     return (
-      <>
-        <header
-          className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3.5 sm:px-7"
-          style={{
-            borderColor: 'var(--border-rule)',
-            backgroundColor: 'var(--bg-subtle)',
-          }}
-        >
+      <div>
+        {/* Clean Rubric Header */}
+        <header className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span
-                className="font-editorial text-xs font-bold tracking-widest select-none"
-                style={{ color: 'var(--accent)' }}
-              >
-                {String(idx + 1).padStart(2, '0')}
+            <div className="mb-1.5 flex flex-wrap items-center gap-2 font-mono text-[10.5px] uppercase tracking-wider">
+              {pagination.isPaged && (
+                <button
+                  type="button"
+                  onClick={() => pagination.goToPage(OVERVIEW_PAGE_KEY, { scrollToTop: true })}
+                  className="rounded border px-2 py-0.5 font-semibold transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--ink-primary)',
+                  }}
+                >
+                  ← {theme.name}
+                </button>
+              )}
+              <span style={{ color: 'var(--accent)' }}>
+                Rubrique {String(idx + 1).padStart(2, '0')}
               </span>
-              <button
-                type="button"
-                onClick={() => onOpenSubtopic(topic.id)}
-                className="font-editorial truncate text-xl font-bold tracking-tight hover:text-[var(--accent)] cursor-pointer sm:text-2xl"
-                style={{ color: 'var(--ink-primary)' }}
-              >
-                {topic.name}
-              </button>
+              <span style={{ color: 'var(--ink-muted)' }}>·</span>
+              <span style={{ color: 'var(--ink-muted)' }}>
+                {briefing
+                  ? `${briefing.reading_time_min} min · ${formatShortDate(briefing.created_at)}`
+                  : `1–${topic.max_cards} cartes`}
+              </span>
               {topic.is_public && (
                 <GlobeIcon
-                  className="h-3.5 w-3.5 shrink-0"
+                  className="h-3 w-3 shrink-0"
                   style={{ color: 'var(--accent)' }}
-                  aria-label="Sous-thème public"
-                />
-              )}
-              {isSectionLive && (
-                <span
-                  className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full"
-                  style={{ backgroundColor: 'var(--accent)' }}
-                  aria-label="Actualisation en cours"
+                  aria-label="Rubrique publique"
                 />
               )}
             </div>
 
-            <div
-              className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]"
-              style={{ color: 'var(--ink-muted)' }}
-            >
-              <span>1–{topic.max_cards} cartes</span>
-              {briefing ? (
-                <>
-                  <span>·</span>
-                  <span>{briefing.reading_time_min} min</span>
-                  <span>·</span>
-                  <span>{formatShortDate(briefing.created_at)}</span>
-                </>
-              ) : (
-                <>
-                  <span>·</span>
-                  <span>Aucune édition</span>
-                </>
-              )}
-            </div>
+            <h1 className="font-display text-3xl font-extrabold tracking-tight sm:text-4xl">
+              {topic.name}
+            </h1>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            {pagination.isPaged && (
-              <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                Page {idx + 1}/{theme.sections.length}
-              </span>
-            )}
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onOpenSubtopic(topic.id, { openSources: true })}
+              className="inline-flex h-8 items-center rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
+              style={{
+                borderColor: 'var(--border-strong)',
+                backgroundColor: 'var(--bg-surface)',
+                color: 'var(--ink-secondary)',
+              }}
+            >
+              Sources ({topic.sources.length})
+            </button>
 
             <button
               type="button"
               onClick={() => onOpenSubtopic(topic.id)}
-              title={`Gérer les sources, l’historique et les réglages de « ${topic.name} »`}
-              className="text-xs underline underline-offset-4 transition-colors hover:text-[var(--accent)] cursor-pointer"
-              style={{ color: 'var(--ink-muted)' }}
+              title={`Ouvrir les réglages et l’historique de « ${topic.name} »`}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
+              style={{
+                borderColor: 'var(--border-strong)',
+                backgroundColor: 'var(--bg-surface)',
+                color: 'var(--ink-secondary)',
+              }}
             >
-              Gérer
+              <SlidersIcon className="h-3.5 w-3.5" />
+              <span>Configurer</span>
             </button>
 
             {isStreamingThisSection ? (
               <button
                 type="button"
                 onClick={onCancelSectionStream}
-                className="rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer"
+                className="inline-flex h-8 items-center rounded-lg border px-3 text-xs font-bold cursor-pointer"
                 style={{
-                  borderColor: 'var(--accent)',
-                  color: 'var(--accent)',
-                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--accent-acid)',
+                  backgroundColor: 'var(--hero-bg)',
+                  color: 'var(--accent-acid)',
                 }}
               >
-                Arrêter
+                Stop
               </button>
             ) : (
               <button
@@ -306,42 +300,29 @@ export function ThemeView({
                 disabled={topic.sources.length === 0 || isAnyRefreshRunning}
                 title={
                   topic.sources.length === 0
-                    ? 'Ajoutez au moins une source à ce sous-thème via Gérer'
+                    ? 'Ajoutez au moins une source à cette rubrique'
                     : isAnyRefreshRunning
                       ? 'Une actualisation est déjà en cours'
                       : `Actualiser « ${topic.name} »`
                 }
-                className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
-                style={{
-                  borderColor: 'var(--border-rule)',
-                  backgroundColor: 'var(--bg-surface)',
-                  color: 'var(--ink-primary)',
-                }}
+                className="kiosque-cta inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-bold disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
               >
-                <RefreshIcon className="h-3 w-3" />
+                <RefreshIcon className="kiosque-spin h-3.5 w-3.5" />
                 <span>Actualiser</span>
               </button>
             )}
           </div>
         </header>
 
-        {(isStreamingThisSection || hasSectionFeedback) && (
-          <div className="px-5 pt-4 sm:px-7">
-            <RefreshProgress
-              isStreaming={isStreamingThisSection}
-              statusEvent={isStreamingThisSection ? statusEvent : null}
-              sourceEvents={
-                isStreamingThisSection ? sourceEvents : (sectionFeedback?.sourceEvents ?? [])
-              }
-              noticeMessage={
-                isStreamingThisSection ? null : (sectionFeedback?.noticeMessage ?? null)
-              }
-              errorEvent={
-                isStreamingThisSection ? null : (sectionFeedback?.errorEvent ?? null)
-              }
-              onDismissNotice={onDismissSectionFeedback}
-            />
-          </div>
+        {hasSectionFeedback && !isStreamingThisSection && (
+          <RefreshProgress
+            isStreaming={false}
+            statusEvent={null}
+            sourceEvents={sectionFeedback?.sourceEvents ?? []}
+            noticeMessage={sectionFeedback?.noticeMessage ?? null}
+            errorEvent={sectionFeedback?.errorEvent ?? null}
+            onDismissNotice={onDismissSectionFeedback}
+          />
         )}
 
         <BriefingView
@@ -349,283 +330,152 @@ export function ThemeView({
           briefing={briefing}
           streamingCards={isSectionLive ? streamingCards : []}
           isStreaming={isSectionLive}
-          embedded
         />
 
         {!briefing && !isSectionLive && (
-          <div className="-mt-3 pb-7 text-center">
+          <div className="mt-4 text-center">
             <button
               type="button"
               onClick={() => onOpenSubtopic(topic.id, { openSources: true })}
-              className="text-xs font-medium underline underline-offset-4 transition-colors hover:text-[var(--accent)] cursor-pointer"
+              className="text-xs font-semibold underline underline-offset-4 transition-colors hover:opacity-80 cursor-pointer"
               style={{ color: 'var(--accent)' }}
             >
               Configurer les sources de « {topic.name} » →
             </button>
           </div>
         )}
-      </>
+      </div>
     )
   }
 
   return (
     <div>
-      {/* Theme Header & Actions */}
-      <header className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-        <div className="min-w-0 flex-1">
-          {isRenaming ? (
-            <form onSubmit={handleRenameSubmit} className="flex flex-wrap items-center gap-2">
-              <input
-                type="text"
-                required
-                autoFocus
-                maxLength={120}
-                value={renameValue}
-                onChange={(e) => setRenameValue(e.target.value)}
-                className="font-editorial rounded-lg border px-3 py-1.5 text-xl font-semibold outline-none"
+      {/* Theme Overview Header (shown on La Une, loading, or empty theme) */}
+      {(isOverviewPage || loading || theme.sections.length === 0) && (
+        <header className="relative mb-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+          <div className="min-w-0 flex-1">
+            <div className="mb-1.5 flex flex-wrap items-center gap-2 font-mono text-[10.5px] uppercase tracking-wider">
+              <span
+                className="rounded border px-1.5 py-0.5 font-semibold"
                 style={{
-                  borderColor: 'var(--border-rule)',
+                  backgroundColor: 'var(--bg-subtle)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--ink-primary)',
+                }}
+              >
+                {editionNumber}
+              </span>
+              <span style={{ color: 'var(--ink-muted)' }}>
+                {theme.sections.length} rubrique{theme.sections.length > 1 ? 's' : ''}
+                {theme.total_reading_time_min > 0
+                  ? ` · ${theme.total_reading_time_min} min`
+                  : ''}
+              </span>
+              {theme.is_public && (
+                <span
+                  className="inline-flex items-center gap-1 font-semibold"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  <GlobeIcon className="h-3 w-3" />
+                  <span>Public</span>
+                </span>
+              )}
+            </div>
+
+            <h1 className="font-display text-3xl font-extrabold tracking-tight sm:text-4xl">
+              {theme.name}
+            </h1>
+          </div>
+
+          <div className="relative flex shrink-0 flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onAddSubtopic}
+              className="inline-flex h-8 items-center gap-1 rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
+              style={{
+                borderColor: 'var(--border-strong)',
+                backgroundColor: 'var(--bg-surface)',
+                color: 'var(--ink-secondary)',
+              }}
+            >
+              <PlusIcon className="h-3.5 w-3.5" />
+              <span>Rubrique</span>
+            </button>
+
+            {!isBatchRefreshing && refreshableSubtopicsCount > 0 && (
+              <button
+                type="button"
+                onClick={onRefreshTheme}
+                disabled={loading || isAnyRefreshRunning}
+                title={`Actualiser les ${refreshableSubtopicsCount} rubriques de ce thème`}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+                style={{
+                  borderColor: 'var(--border-strong)',
                   backgroundColor: 'var(--bg-surface)',
                   color: 'var(--ink-primary)',
                 }}
-              />
-              <button
-                type="submit"
-                disabled={updatingMeta}
-                className="rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
-                style={{ backgroundColor: 'var(--accent)' }}
               >
-                Enregistrer
+                <RefreshIcon className="h-3.5 w-3.5" />
+                <span>Actualiser le thème</span>
               </button>
-              <button
-                type="button"
-                onClick={() => setIsRenaming(false)}
-                className="rounded-lg border px-3 py-1.5 text-xs cursor-pointer"
-                style={{ borderColor: 'var(--border-rule)', color: 'var(--ink-muted)' }}
-              >
-                Annuler
-              </button>
-            </form>
-          ) : (
-            <div className="flex flex-wrap items-baseline gap-3">
-              <h1 className="font-editorial text-3xl font-bold tracking-tight sm:text-4xl">
-                {theme.name}
-              </h1>
-              <button
-                type="button"
-                onClick={() => {
-                  setRenameValue(theme.name)
-                  setIsRenaming(true)
-                }}
-                className="text-xs underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
-                style={{ color: 'var(--ink-muted)' }}
-              >
-                Renommer
-              </button>
-            </div>
-          )}
+            )}
 
-          <div
-            className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs"
-            style={{ color: 'var(--ink-muted)' }}
-          >
             <button
               type="button"
-              disabled={updatingMeta}
-              onClick={() => onTogglePublic(false)}
-              className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 transition-colors cursor-pointer"
+              onClick={() => setConfigOpen((prev) => !prev)}
+              aria-expanded={configOpen}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
               style={{
-                borderColor: theme.is_public ? 'var(--accent)' : 'var(--border-rule)',
-                backgroundColor: theme.is_public ? 'var(--accent-soft)' : 'transparent',
-                color: theme.is_public ? 'var(--accent)' : 'var(--ink-muted)',
+                borderColor: configOpen ? 'var(--accent)' : 'var(--border-strong)',
+                backgroundColor: configOpen ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                color: configOpen ? 'var(--accent)' : 'var(--ink-secondary)',
               }}
             >
-              <GlobeIcon className="h-3 w-3" />
-              <span>{theme.is_public ? 'Thème public (lecture seule)' : 'Thème privé'}</span>
+              <SlidersIcon className="h-3.5 w-3.5" />
+              <span>Configurer</span>
             </button>
 
-            {theme.is_public && onOpenPublicThemeSlug && (
-              <button
-                type="button"
-                onClick={() => onOpenPublicThemeSlug(theme.slug)}
-                className="underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
-              >
-                Aperçu /p/theme/{theme.slug}
-              </button>
-            )}
-
-            {theme.is_public && (
-              <button
-                type="button"
-                onClick={handleCopyPublicUrl}
-                className="underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
-              >
-                {copiedPublicUrl ? 'Lien copié' : 'Copier le lien'}
-              </button>
-            )}
-
-            <span>
-              {theme.sections.length} sous-thème{theme.sections.length > 1 ? 's' : ''}
-            </span>
-            {theme.total_reading_time_min > 0 && (
-              <span className="font-medium" style={{ color: 'var(--accent)' }}>
-                Lecture cumulée · {theme.total_reading_time_min} min
-              </span>
-            )}
+            <ThemeConfigPopover
+              open={configOpen}
+              onClose={() => setConfigOpen(false)}
+              theme={theme}
+              updatingMeta={updatingMeta}
+              isAnyRefreshRunning={isAnyRefreshRunning}
+              copiedPublicUrl={copiedPublicUrl}
+              hasPrivateSubtopics={hasPrivateSubtopics}
+              onRename={onRenameTheme}
+              onTogglePublic={onTogglePublic}
+              onOpenPublicThemeSlug={onOpenPublicThemeSlug}
+              onCopyPublicUrl={handleCopyPublicUrl}
+              onOpenOrganizer={onOpenOrganizer}
+              onDelete={onDeleteTheme}
+            />
           </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={onAddSubtopic}
-            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
-            style={{
-              borderColor: 'var(--border-rule)',
-              backgroundColor: 'var(--bg-surface)',
-              color: 'var(--ink-primary)',
-            }}
-          >
-            <PlusIcon className="h-3.5 w-3.5" />
-            <span>Sous-thème</span>
-          </button>
-
-          {isBatchRefreshing && batchProgress ? (
-            <button
-              type="button"
-              onClick={onCancelBatch}
-              className="inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium cursor-pointer"
-              style={{
-                borderColor: 'var(--accent)',
-                color: 'var(--accent)',
-                backgroundColor: 'var(--bg-surface)',
-              }}
-            >
-              <span>
-                Arrêter ({batchProgress.current}/{batchProgress.total})
-              </span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onRefreshTheme}
-              disabled={loading || refreshableSubtopicsCount === 0 || isAnyRefreshRunning}
-              title={
-                refreshableSubtopicsCount === 0
-                  ? 'Ajoutez au moins une source à un sous-thème avant d’actualiser'
-                  : isAnyRefreshRunning
-                    ? 'Une actualisation est déjà en cours'
-                    : `Actualiser séquentiellement ${refreshableSubtopicsCount} sous-thème(s)`
-              }
-              className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:opacity-45 cursor-pointer"
-              style={{ backgroundColor: 'var(--accent)' }}
-            >
-              <RefreshIcon className="h-3.5 w-3.5" />
-              <span>Actualiser le thème</span>
-            </button>
-          )}
-
-          {confirmingDelete ? (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                disabled={isAnyRefreshRunning || updatingMeta}
-                onClick={() => onDeleteTheme(false)}
-                className="rounded-lg border px-2.5 py-2 text-xs font-medium disabled:opacity-45 cursor-pointer"
-                style={{
-                  borderColor: 'var(--accent)',
-                  color: 'var(--accent)',
-                  backgroundColor: 'var(--bg-surface)',
-                }}
-              >
-                Détacher les sous-thèmes
-              </button>
-              {theme.sections.length > 0 && (
-                <button
-                  type="button"
-                  disabled={isAnyRefreshRunning || updatingMeta}
-                  onClick={() => onDeleteTheme(true)}
-                  className="rounded-lg px-2.5 py-2 text-xs font-medium text-white disabled:opacity-45 cursor-pointer"
-                  style={{ backgroundColor: 'var(--accent)' }}
-                >
-                  Tout supprimer
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setConfirmingDelete(false)}
-                className="rounded-lg border px-2.5 py-2 text-xs cursor-pointer"
-                style={{ borderColor: 'var(--border-rule)', color: 'var(--ink-muted)' }}
-              >
-                Annuler
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setConfirmingDelete(true)}
-              disabled={isAnyRefreshRunning}
-              title="Supprimer ce thème"
-              aria-label="Supprimer ce thème"
-              className="inline-flex items-center rounded-lg border p-2 transition-colors hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
-              style={{ borderColor: 'var(--border-rule)', color: 'var(--ink-muted)' }}
-            >
-              <TrashIcon className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </div>
-      </header>
-
-      {/* Public subtopics visibility hint */}
-      {theme.is_public && hasPrivateSubtopics && (
-        <div
-          className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs"
-          style={{
-            borderColor: 'var(--border-rule)',
-            backgroundColor: 'var(--bg-subtle)',
-            color: 'var(--ink-secondary)',
-          }}
-        >
-          <span>
-            Seuls les sous-thèmes marqués publics apparaîtront sur la page partagée du thème.
-          </span>
-          <button
-            type="button"
-            disabled={updatingMeta}
-            onClick={() => onTogglePublic(true)}
-            className="font-semibold underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
-            style={{ color: 'var(--accent)' }}
-          >
-            Rendre tous les sous-thèmes publics
-          </button>
-        </div>
+        </header>
       )}
 
-      {/* Batch / Theme-level refresh progress */}
-      {(isBatchRefreshing || themeNoticeMessage || themeErrorEvent) && (
+      {/* Theme-level completion / error notice (live progress stays in TopNav capsule) */}
+      {!isBatchRefreshing && (themeNoticeMessage || themeErrorEvent) && (
         <RefreshProgress
           isStreaming={false}
-          statusEvent={isBatchRefreshing ? statusEvent : null}
-          sourceEvents={isBatchRefreshing ? sourceEvents : []}
+          statusEvent={null}
+          sourceEvents={[]}
           noticeMessage={themeNoticeMessage}
           errorEvent={themeErrorEvent}
-          batchProgress={batchProgress}
-          batchLabel={batchLabel}
-          onCancelBatch={onCancelBatch}
           onDismissNotice={onDismissThemeNotice}
         />
       )}
 
       {loading ? (
         <div
-          className="rounded-xl border px-6 py-12 text-center text-sm"
+          className="rounded-xl border px-6 py-14 text-center text-sm"
           style={{
             borderColor: 'var(--border-rule)',
             backgroundColor: 'var(--bg-surface)',
             color: 'var(--ink-muted)',
           }}
         >
-          Composition de l’édition du thème…
+          Composition de l’édition…
         </div>
       ) : theme.sections.length === 0 ? (
         <section
@@ -634,31 +484,32 @@ export function ThemeView({
             pagination.canNavigate ? pagination.touchHandlers.onTouchStart : undefined
           }
           onTouchEnd={pagination.canNavigate ? pagination.touchHandlers.onTouchEnd : undefined}
-          className={`overflow-hidden rounded-xl border touch-pan-y ${slideAnimationClass}`}
-          style={{
-            borderColor: 'var(--border-rule)',
-            backgroundColor: 'var(--bg-surface)',
-          }}
+          className={`touch-pan-y ${slideAnimationClass}`}
         >
-          <div className="px-6 py-12 text-center">
-            <p className="font-editorial text-xl font-medium">
-              Aucun sous-thème dans « {theme.name} »
+          <div
+            className="rounded-xl border border-dashed px-6 py-14 text-center"
+            style={{
+              borderColor: 'var(--border-strong)',
+              backgroundColor: 'var(--bg-surface)',
+            }}
+          >
+            <p className="font-display text-xl font-bold">
+              Aucune rubrique dans « {theme.name} »
             </p>
             <p
               className="mx-auto mt-2 max-w-md text-sm leading-relaxed"
               style={{ color: 'var(--ink-muted)' }}
             >
-              Segmentez ce thème en sous-thèmes dédiés (ex. Nationale, Internationale) pour obtenir
-              une édition structurée sans perdre de sujets.
+              Découpez ce thème en rubriques dédiées (ex. Nationale, Internationale) pour composer
+              une Une Bento structurée.
             </p>
             <button
               type="button"
               onClick={onAddSubtopic}
-              className="mt-5 inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-sm font-medium text-white cursor-pointer"
-              style={{ backgroundColor: 'var(--accent)' }}
+              className="kiosque-cta mt-5 inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-bold cursor-pointer"
             >
               <PlusIcon className="h-4 w-4" />
-              <span>Ajouter un sous-thème</span>
+              <span>Ajouter une rubrique</span>
             </button>
           </div>
 
@@ -684,76 +535,48 @@ export function ThemeView({
           )}
         </section>
       ) : (
-        <div>
-          {pagination.isPaged && (
-            <ThemeRubricsNav
-              idPrefix={idPrefix}
-              ariaLabel="Sommaire du thème"
+        <section
+          key={`${theme.id}-${String(pagination.activeKey)}`}
+          onTouchStart={
+            pagination.canNavigate ? pagination.touchHandlers.onTouchStart : undefined
+          }
+          onTouchEnd={pagination.canNavigate ? pagination.touchHandlers.onTouchEnd : undefined}
+          className={`touch-pan-y ${slideAnimationClass}`}
+        >
+          {isOverviewPage ? (
+            <ThemeOverviewPanel
               sections={sectionSummaries}
-              activeKey={pagination.activeKey}
-              tabsRef={pagination.tabsRef}
-              activeTabRef={pagination.activeTabRef}
-              onSelectPage={(key) => pagination.goToPage(key)}
+              onOpenSection={(topicId) =>
+                pagination.goToPage(topicId, { scrollToTop: true })
+              }
             />
+          ) : activeSectionEntry ? (
+            renderSectionPage(activeSectionEntry.section, activeSectionEntry.idx)
+          ) : (
+            renderSectionPage(theme.sections[0], 0)
           )}
 
-          <section
-            key={`${theme.id}-${String(pagination.activeKey)}`}
-            role={pagination.isPaged ? 'tabpanel' : undefined}
-            id={pagination.isPaged ? getThemePanelId(idPrefix, pagination.activeKey) : undefined}
-            aria-labelledby={
-              pagination.isPaged ? getThemeTabId(idPrefix, pagination.activeKey) : undefined
-            }
-            onTouchStart={
-              pagination.canNavigate ? pagination.touchHandlers.onTouchStart : undefined
-            }
-            onTouchEnd={pagination.canNavigate ? pagination.touchHandlers.onTouchEnd : undefined}
-            className={`overflow-hidden rounded-xl border touch-pan-y ${slideAnimationClass}`}
-            style={{
-              borderColor:
-                activeSectionEntry &&
-                (streamingTopicId === activeSectionEntry.section.topic.id ||
-                  activeBatchTopicId === activeSectionEntry.section.topic.id)
-                  ? 'var(--accent)'
-                  : 'var(--border-rule)',
-              backgroundColor: 'var(--bg-surface)',
-            }}
-          >
-            {pagination.isPaged && pagination.activeKey === OVERVIEW_PAGE_KEY ? (
-              <ThemeOverviewPanel
-                sections={sectionSummaries}
-                onOpenSection={(topicId) =>
-                  pagination.goToPage(topicId, { scrollToTop: true })
-                }
-              />
-            ) : activeSectionEntry ? (
-              renderSectionContent(activeSectionEntry.section, activeSectionEntry.idx)
-            ) : (
-              renderSectionContent(theme.sections[0], 0)
-            )}
-
-            {showFooter && (
-              <ThemePageFooter
-                sections={sectionSummaries}
-                isPaged={pagination.isPaged}
-                prevKey={pagination.prevKey}
-                nextKey={pagination.nextKey}
-                subtopicPosition={pagination.subtopicPosition}
-                totalSubtopics={pagination.totalSubtopics}
-                onNavigate={(key) => pagination.goToPage(key, { scrollToTop: true })}
-                onBackToOverview={() =>
-                  pagination.goToPage(OVERVIEW_PAGE_KEY, { scrollToTop: true })
-                }
-                prevTheme={prevTheme}
-                nextTheme={nextTheme}
-                onNavigatePrevTheme={onNavigatePrevTheme}
-                onNavigateNextTheme={onNavigateNextTheme}
-                themePosition={themePosition}
-                totalThemes={totalThemes}
-              />
-            )}
-          </section>
-        </div>
+          {showFooter && (
+            <ThemePageFooter
+              sections={sectionSummaries}
+              isPaged={pagination.isPaged}
+              prevKey={pagination.prevKey}
+              nextKey={pagination.nextKey}
+              subtopicPosition={pagination.subtopicPosition}
+              totalSubtopics={pagination.totalSubtopics}
+              onNavigate={(key) => pagination.goToPage(key, { scrollToTop: true })}
+              onBackToOverview={() =>
+                pagination.goToPage(OVERVIEW_PAGE_KEY, { scrollToTop: true })
+              }
+              prevTheme={prevTheme}
+              nextTheme={nextTheme}
+              onNavigatePrevTheme={onNavigatePrevTheme}
+              onNavigateNextTheme={onNavigateNextTheme}
+              themePosition={themePosition}
+              totalThemes={totalThemes}
+            />
+          )}
+        </section>
       )}
     </div>
   )
