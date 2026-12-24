@@ -268,48 +268,89 @@ export function ThemeOverviewPanel<K extends string | number>({
 
 interface ThemePageFooterProps<K extends string | number> {
   sections: readonly ThemePagerSectionSummary<K>[]
+  isPaged?: boolean
   prevKey: ThemePageKey<K> | null
   nextKey: ThemePageKey<K> | null
   subtopicPosition: number
   totalSubtopics: number
   onNavigate: (key: ThemePageKey<K>) => void
   onBackToOverview: () => void
+  prevTheme?: { id: number; name: string } | null
+  nextTheme?: { id: number; name: string } | null
+  onNavigatePrevTheme?: () => void
+  onNavigateNextTheme?: () => void
+  themePosition?: number
+  totalThemes?: number
 }
 
 export function ThemePageFooter<K extends string | number>({
   sections,
+  isPaged,
   prevKey,
   nextKey,
   subtopicPosition,
   totalSubtopics,
   onNavigate,
   onBackToOverview,
+  prevTheme = null,
+  nextTheme = null,
+  onNavigatePrevTheme,
+  onNavigateNextTheme,
+  themePosition,
+  totalThemes,
 }: ThemePageFooterProps<K>) {
   const findSection = (key: ThemePageKey<K> | null) => {
     if (key === null || key === OVERVIEW_PAGE_KEY) return null
     return sections.find((s) => s.key === key) ?? null
   }
 
+  const resolvedIsPaged = isPaged ?? sections.length >= 2
   const prevSection = findSection(prevKey)
   const nextSection = findSection(nextKey)
   const isLastPage = nextKey === null
+  const canGoPrevTheme = prevKey === null && Boolean(prevTheme && onNavigatePrevTheme)
+  const canGoNextTheme = isLastPage && Boolean(nextTheme && onNavigateNextTheme)
+  const prevDisabled = prevKey === null && !canGoPrevTheme
 
   const prevFullLabel =
     prevKey === OVERVIEW_PAGE_KEY
       ? '00 · La Une'
       : prevSection
         ? `${prevSection.numberLabel} · ${prevSection.name}`
-        : 'Précédent'
+        : canGoPrevTheme && prevTheme
+          ? `Thème préc. : ${prevTheme.name}`
+          : 'Précédent'
   const prevCompactLabel =
-    prevKey === OVERVIEW_PAGE_KEY ? 'Une' : (prevSection?.numberLabel ?? 'Préc.')
+    prevKey === OVERVIEW_PAGE_KEY
+      ? 'Une'
+      : prevSection
+        ? prevSection.numberLabel
+        : canGoPrevTheme && prevTheme
+          ? prevTheme.name
+          : 'Préc.'
 
   const nextFullLabel = nextSection
     ? `Suivant : ${nextSection.numberLabel} · ${nextSection.name}`
     : 'Suivant'
   const nextCompactLabel = nextSection ? `Suiv. (${nextSection.numberLabel})` : 'Suivant'
 
-  const centerCompactLabel =
-    subtopicPosition === 0 ? 'La Une' : `Page ${subtopicPosition}/${totalSubtopics}`
+  const centerCompactLabel = canGoNextTheme
+    ? resolvedIsPaged
+      ? `Fin · Page ${subtopicPosition}/${totalSubtopics}`
+      : themePosition && totalThemes
+        ? `Thème ${themePosition}/${totalThemes}`
+        : 'Fin du thème'
+    : subtopicPosition === 0
+      ? 'La Une'
+      : `Page ${subtopicPosition}/${totalSubtopics}`
+
+  const handlePrevClick = () => {
+    if (prevKey !== null) {
+      onNavigate(prevKey)
+    } else if (canGoPrevTheme) {
+      onNavigatePrevTheme?.()
+    }
+  }
 
   return (
     <footer
@@ -322,8 +363,12 @@ export function ThemePageFooter<K extends string | number>({
     >
       <button
         type="button"
-        disabled={prevKey === null}
-        onClick={() => prevKey !== null && onNavigate(prevKey)}
+        disabled={prevDisabled}
+        onClick={handlePrevClick}
+        title={canGoPrevTheme && prevTheme ? `Thème précédent : ${prevTheme.name}` : undefined}
+        aria-label={
+          canGoPrevTheme && prevTheme ? `Thème précédent : ${prevTheme.name}` : undefined
+        }
         className="inline-flex max-w-[44%] items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:border-[var(--border-rule)] disabled:hover:text-[var(--ink-primary)] cursor-pointer"
         style={{
           borderColor: 'var(--border-rule)',
@@ -340,7 +385,12 @@ export function ThemePageFooter<K extends string | number>({
         className="order-3 w-full text-center text-[11px] sm:order-2 sm:w-auto"
         style={{ color: 'var(--ink-muted)' }}
       >
-        {isLastPage ? (
+        {canGoNextTheme ? (
+          <>
+            <span className="sm:hidden">{centerCompactLabel}</span>
+            <span className="hidden sm:inline">Fin du thème · Touches ← / → · Swipe</span>
+          </>
+        ) : isLastPage ? (
           <span className="font-medium" style={{ color: 'var(--ink-secondary)' }}>
             Édition terminée
           </span>
@@ -352,7 +402,23 @@ export function ThemePageFooter<K extends string | number>({
         )}
       </span>
 
-      {isLastPage ? (
+      {canGoNextTheme && nextTheme ? (
+        <button
+          type="button"
+          onClick={onNavigateNextTheme}
+          title={`Passer au thème suivant : ${nextTheme.name}`}
+          aria-label={`Thème suivant : ${nextTheme.name}`}
+          className="order-2 inline-flex max-w-[50%] items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90 cursor-pointer sm:order-3"
+          style={{
+            borderColor: 'var(--accent)',
+            backgroundColor: 'var(--accent)',
+          }}
+        >
+          <span className="truncate sm:hidden">{nextTheme.name}</span>
+          <span className="hidden truncate sm:inline">Thème suivant : {nextTheme.name}</span>
+          <span aria-hidden="true">→</span>
+        </button>
+      ) : isLastPage && resolvedIsPaged ? (
         <button
           type="button"
           onClick={onBackToOverview}
@@ -364,6 +430,20 @@ export function ThemePageFooter<K extends string | number>({
           }}
         >
           <span>Retour à La Une</span>
+        </button>
+      ) : isLastPage ? (
+        <button
+          type="button"
+          disabled
+          className="order-2 inline-flex max-w-[50%] items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-35 sm:order-3"
+          style={{
+            borderColor: 'var(--border-rule)',
+            backgroundColor: 'var(--bg-surface)',
+            color: 'var(--ink-primary)',
+          }}
+        >
+          <span className="truncate">Suivant</span>
+          <span aria-hidden="true">→</span>
         </button>
       ) : (
         <button

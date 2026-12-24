@@ -5,8 +5,11 @@ import {
   OVERVIEW_PAGE_KEY,
   getThemePanelId,
   getThemeTabId,
+  type SlideDirection,
+  type ThemePageEntry,
 } from '../lib/themePagination'
 import { useThemePagination } from '../lib/useThemePagination'
+import type { AdjacentThemeSummary } from '../lib/workspaceSelection'
 import type {
   BriefingCard,
   SseErrorEvent,
@@ -59,6 +62,14 @@ interface ThemeViewProps {
   onCancelSectionStream: () => void
   onOpenPublicThemeSlug?: (slug: string) => void
   onCopyFallback?: (url: string) => void
+  entryPage?: ThemePageEntry
+  entrySlideDirection?: SlideDirection
+  prevTheme?: AdjacentThemeSummary | null
+  nextTheme?: AdjacentThemeSummary | null
+  themePosition?: number
+  totalThemes?: number
+  onNavigatePrevTheme?: () => void
+  onNavigateNextTheme?: () => void
 }
 
 export function ThemeView({
@@ -89,6 +100,14 @@ export function ThemeView({
   onCancelSectionStream,
   onOpenPublicThemeSlug,
   onCopyFallback,
+  entryPage = 'saved',
+  entrySlideDirection = null,
+  prevTheme = null,
+  nextTheme = null,
+  themePosition,
+  totalThemes,
+  onNavigatePrevTheme,
+  onNavigateNextTheme,
 }: ThemeViewProps) {
   const [isRenaming, setIsRenaming] = useState(false)
   const [renameValue, setRenameValue] = useState(theme.name)
@@ -102,7 +121,13 @@ export function ThemeView({
   const pagination = useThemePagination({
     sectionKeys: allSectionIds,
     storageScope: `private:${theme.id}`,
+    entry: entryPage,
+    initialSlideDirection: entrySlideDirection,
+    disabled: loading,
+    onNavigatePrevBoundary: prevTheme ? onNavigatePrevTheme : undefined,
+    onNavigateNextBoundary: nextTheme ? onNavigateNextTheme : undefined,
   })
+  const showFooter = pagination.isPaged || prevTheme !== null || nextTheme !== null
 
   // Reset transient inline UI states when switching themes.
   useEffect(() => {
@@ -604,31 +629,59 @@ export function ThemeView({
         </div>
       ) : theme.sections.length === 0 ? (
         <section
-          className="rounded-xl border px-6 py-12 text-center"
+          key={`${theme.id}-empty`}
+          onTouchStart={
+            pagination.canNavigate ? pagination.touchHandlers.onTouchStart : undefined
+          }
+          onTouchEnd={pagination.canNavigate ? pagination.touchHandlers.onTouchEnd : undefined}
+          className={`overflow-hidden rounded-xl border touch-pan-y ${slideAnimationClass}`}
           style={{
             borderColor: 'var(--border-rule)',
             backgroundColor: 'var(--bg-surface)',
           }}
         >
-          <p className="font-editorial text-xl font-medium">
-            Aucun sous-thème dans « {theme.name} »
-          </p>
-          <p
-            className="mx-auto mt-2 max-w-md text-sm leading-relaxed"
-            style={{ color: 'var(--ink-muted)' }}
-          >
-            Segmentez ce thème en sous-thèmes dédiés (ex. Nationale, Internationale) pour obtenir
-            une édition structurée sans perdre de sujets.
-          </p>
-          <button
-            type="button"
-            onClick={onAddSubtopic}
-            className="mt-5 inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-sm font-medium text-white cursor-pointer"
-            style={{ backgroundColor: 'var(--accent)' }}
-          >
-            <PlusIcon className="h-4 w-4" />
-            <span>Ajouter un sous-thème</span>
-          </button>
+          <div className="px-6 py-12 text-center">
+            <p className="font-editorial text-xl font-medium">
+              Aucun sous-thème dans « {theme.name} »
+            </p>
+            <p
+              className="mx-auto mt-2 max-w-md text-sm leading-relaxed"
+              style={{ color: 'var(--ink-muted)' }}
+            >
+              Segmentez ce thème en sous-thèmes dédiés (ex. Nationale, Internationale) pour obtenir
+              une édition structurée sans perdre de sujets.
+            </p>
+            <button
+              type="button"
+              onClick={onAddSubtopic}
+              className="mt-5 inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-sm font-medium text-white cursor-pointer"
+              style={{ backgroundColor: 'var(--accent)' }}
+            >
+              <PlusIcon className="h-4 w-4" />
+              <span>Ajouter un sous-thème</span>
+            </button>
+          </div>
+
+          {showFooter && (
+            <ThemePageFooter
+              sections={sectionSummaries}
+              isPaged={false}
+              prevKey={null}
+              nextKey={null}
+              subtopicPosition={0}
+              totalSubtopics={0}
+              onNavigate={(key) => pagination.goToPage(key, { scrollToTop: true })}
+              onBackToOverview={() =>
+                pagination.goToPage(OVERVIEW_PAGE_KEY, { scrollToTop: true })
+              }
+              prevTheme={prevTheme}
+              nextTheme={nextTheme}
+              onNavigatePrevTheme={onNavigatePrevTheme}
+              onNavigateNextTheme={onNavigateNextTheme}
+              themePosition={themePosition}
+              totalThemes={totalThemes}
+            />
+          )}
         </section>
       ) : (
         <div>
@@ -645,14 +698,16 @@ export function ThemeView({
           )}
 
           <section
-            key={String(pagination.activeKey)}
+            key={`${theme.id}-${String(pagination.activeKey)}`}
             role={pagination.isPaged ? 'tabpanel' : undefined}
             id={pagination.isPaged ? getThemePanelId(idPrefix, pagination.activeKey) : undefined}
             aria-labelledby={
               pagination.isPaged ? getThemeTabId(idPrefix, pagination.activeKey) : undefined
             }
-            onTouchStart={pagination.isPaged ? pagination.touchHandlers.onTouchStart : undefined}
-            onTouchEnd={pagination.isPaged ? pagination.touchHandlers.onTouchEnd : undefined}
+            onTouchStart={
+              pagination.canNavigate ? pagination.touchHandlers.onTouchStart : undefined
+            }
+            onTouchEnd={pagination.canNavigate ? pagination.touchHandlers.onTouchEnd : undefined}
             className={`overflow-hidden rounded-xl border touch-pan-y ${slideAnimationClass}`}
             style={{
               borderColor:
@@ -677,9 +732,10 @@ export function ThemeView({
               renderSectionContent(theme.sections[0], 0)
             )}
 
-            {pagination.isPaged && (
+            {showFooter && (
               <ThemePageFooter
                 sections={sectionSummaries}
+                isPaged={pagination.isPaged}
                 prevKey={pagination.prevKey}
                 nextKey={pagination.nextKey}
                 subtopicPosition={pagination.subtopicPosition}
@@ -688,6 +744,12 @@ export function ThemeView({
                 onBackToOverview={() =>
                   pagination.goToPage(OVERVIEW_PAGE_KEY, { scrollToTop: true })
                 }
+                prevTheme={prevTheme}
+                nextTheme={nextTheme}
+                onNavigatePrevTheme={onNavigatePrevTheme}
+                onNavigateNextTheme={onNavigateNextTheme}
+                themePosition={themePosition}
+                totalThemes={totalThemes}
               />
             )}
           </section>

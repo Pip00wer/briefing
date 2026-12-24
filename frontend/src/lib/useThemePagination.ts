@@ -3,19 +3,25 @@ import {
   OVERVIEW_PAGE_KEY,
   buildThemePageKeys,
   getAdjacentPageKeys,
-  loadSavedThemePageKey,
   resolveActivePageKey,
+  resolveEntryPageKey,
   resolveHorizontalSwipe,
   resolveSlideDirection,
   saveThemePageKey,
   shouldIgnoreKeyboardNav,
   type SlideDirection,
+  type ThemePageEntry,
   type ThemePageKey,
 } from './themePagination'
 
 interface UseThemePaginationOptions<K extends string | number> {
   sectionKeys: readonly K[]
   storageScope: string
+  entry?: ThemePageEntry
+  initialSlideDirection?: SlideDirection
+  disabled?: boolean
+  onNavigatePrevBoundary?: () => void
+  onNavigateNextBoundary?: () => void
 }
 
 interface GoToPageOptions {
@@ -27,30 +33,46 @@ const INTERACTIVE_SWIPE_BLOCKLIST = 'button, a, input, textarea, select, [data-n
 export function useThemePagination<K extends string | number>({
   sectionKeys,
   storageScope,
+  entry = 'saved',
+  initialSlideDirection = null,
+  disabled = false,
+  onNavigatePrevBoundary,
+  onNavigateNextBoundary,
 }: UseThemePaginationOptions<K>) {
   const pages = useMemo(() => buildThemePageKeys(sectionKeys), [sectionKeys])
   const isPaged = sectionKeys.length >= 2
+  const hasBoundaryNav = Boolean(onNavigatePrevBoundary || onNavigateNextBoundary)
+  const canNavigate = !disabled && (isPaged || hasBoundaryNav)
 
   const [state, setState] = useState<{
     scope: string
     activeKey: ThemePageKey<K>
     slideDirection: SlideDirection
     hasNavigated: boolean
+    pendingEntry: ThemePageEntry | null
   }>(() => ({
     scope: storageScope,
-    activeKey: loadSavedThemePageKey(storageScope, pages),
-    slideDirection: null,
-    hasNavigated: false,
+    activeKey: resolveEntryPageKey(storageScope, pages, entry),
+    slideDirection: initialSlideDirection,
+    hasNavigated: entry !== 'saved',
+    pendingEntry: pages.length === 0 && entry !== 'saved' ? entry : null,
   }))
 
-  // Reset to the newly scoped theme's saved page (or overview) without animation.
+  // Reset to the newly scoped theme's entry page (saved, start, or end).
   if (state.scope !== storageScope) {
     setState({
       scope: storageScope,
-      activeKey: loadSavedThemePageKey(storageScope, pages),
-      slideDirection: null,
-      hasNavigated: false,
+      activeKey: resolveEntryPageKey(storageScope, pages, entry),
+      slideDirection: initialSlideDirection,
+      hasNavigated: entry !== 'saved',
+      pendingEntry: pages.length === 0 && entry !== 'saved' ? entry : null,
     })
+  } else if (state.pendingEntry !== null && pages.length > 0) {
+    setState((prev) => ({
+      ...prev,
+      activeKey: resolveEntryPageKey(storageScope, pages, prev.pendingEntry ?? 'saved'),
+      pendingEntry: null,
+    }))
   }
 
   const activeKey = resolveActivePageKey(pages, state.activeKey)
@@ -67,19 +89,29 @@ export function useThemePagination<K extends string | number>({
   const pagesRef = useRef(pages)
   const activeKeyRef = useRef(activeKey)
   const storageScopeRef = useRef(storageScope)
+  const onPrevBoundaryRef = useRef(onNavigatePrevBoundary)
+  const onNextBoundaryRef = useRef(onNavigateNextBoundary)
   pagesRef.current = pages
   activeKeyRef.current = activeKey
   storageScopeRef.current = storageScope
+  onPrevBoundaryRef.current = onNavigatePrevBoundary
+  onNextBoundaryRef.current = onNavigateNextBoundary
+
+  // Persist explicit cross-theme entry position (start/end) so returning later stays consistent.
+  useEffect(() => {
+    if (entry === 'saved' || pages.length === 0) return
+    saveThemePageKey(storageScope, activeKey)
+  }, [storageScope, entry, activeKey, pages.length])
 
   // Keep the active tab visible inside the horizontal tablist after navigation.
   useEffect(() => {
-    if (!state.hasNavigated || !isPaged) return
+    if (disabled || !state.hasNavigated || !isPaged) return
     const tabEl = activeTabRef.current
     const navEl = tabsRef.current
     if (!tabEl || !navEl) return
     if (navEl.scrollWidth <= navEl.clientWidth) return
     tabEl.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' })
-  }, [activeKey, isPaged, state.hasNavigated])
+  }, [activeKey, disabled, isPaged, state.hasNavigated])
 
   const goToPage = useCallback((targetKey: ThemePageKey<K>, options?: GoToPageOptions) => {
     const currentPages = pagesRef.current
@@ -98,6 +130,7 @@ export function useThemePagination<K extends string | number>({
       activeKey: resolvedTarget,
       slideDirection: direction,
       hasNavigated: true,
+      pendingEntry: null,
     })
 
     if (options?.scrollToTop) {
@@ -114,6 +147,8 @@ export function useThemePagination<K extends string | number>({
       const { prev } = getAdjacentPageKeys(currentPages, activeKeyRef.current)
       if (prev !== null) {
         goToPage(prev, options)
+      } else {
+        onPrevBoundaryRef.current?.()
       }
     },
     [goToPage],
@@ -125,6 +160,8 @@ export function useThemePagination<K extends string | number>({
       const { next } = getAdjacentPageKeys(currentPages, activeKeyRef.current)
       if (next !== null) {
         goToPage(next, options)
+      } else {
+        onNextBoundaryRef.current?.()
       }
     },
     [goToPage],
@@ -132,7 +169,7 @@ export function useThemePagination<K extends string | number>({
 
   // Keyboard navigation: ArrowLeft / ArrowRight when not typing in an input.
   useEffect(() => {
-    if (!isPaged) return
+    if (!canNavigate) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
       if (
@@ -153,11 +190,11 @@ export function useThemePagination<K extends string | number>({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isPaged, goNext, goPrev])
+  }, [canNavigate, goNext, goPrev])
 
   const onTouchStart = useCallback(
     (event: React.TouchEvent<HTMLElement>) => {
-      if (!isPaged || event.touches.length !== 1) {
+      if (!canNavigate || event.touches.length !== 1) {
         touchStartRef.current = null
         return
       }
@@ -169,14 +206,14 @@ export function useThemePagination<K extends string | number>({
       const touch = event.touches[0]
       touchStartRef.current = { x: touch.clientX, y: touch.clientY }
     },
-    [isPaged],
+    [canNavigate],
   )
 
   const onTouchEnd = useCallback(
     (event: React.TouchEvent<HTMLElement>) => {
       const start = touchStartRef.current
       touchStartRef.current = null
-      if (!isPaged || !start || event.changedTouches.length !== 1) return
+      if (!canNavigate || !start || event.changedTouches.length !== 1) return
 
       const touch = event.changedTouches[0]
       const swipe = resolveHorizontalSwipe(touch.clientX - start.x, touch.clientY - start.y)
@@ -186,7 +223,7 @@ export function useThemePagination<K extends string | number>({
         goPrev({ scrollToTop: true })
       }
     },
-    [isPaged, goNext, goPrev],
+    [canNavigate, goNext, goPrev],
   )
 
   const touchHandlers = useMemo(
@@ -199,6 +236,7 @@ export function useThemePagination<K extends string | number>({
 
   return {
     isPaged,
+    canNavigate,
     pages,
     activeKey,
     slideDirection,

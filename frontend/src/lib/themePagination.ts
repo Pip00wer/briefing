@@ -6,6 +6,8 @@ export type ThemePageKey<K extends string | number = string | number> =
 
 export type SlideDirection = 'next' | 'prev' | null
 
+export type ThemePageEntry = 'saved' | 'start' | 'end'
+
 export const THEME_PAGE_STORAGE_PREFIX = 'briefing-theme-page:'
 
 export interface StorageLike {
@@ -138,6 +140,18 @@ export function loadSavedThemePageKey<K extends string | number>(
   } catch {
     return fallback
   }
+}
+
+export function resolveEntryPageKey<K extends string | number>(
+  scope: string,
+  pages: readonly ThemePageKey<K>[],
+  entry: ThemePageEntry = 'saved',
+  storage?: StorageLike | null,
+): ThemePageKey<K> {
+  if (pages.length === 0) return OVERVIEW_PAGE_KEY
+  if (entry === 'start') return pages[0]
+  if (entry === 'end') return pages[pages.length - 1]
+  return loadSavedThemePageKey(scope, pages, storage)
 }
 
 export function saveThemePageKey<K extends string | number>(
