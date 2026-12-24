@@ -22,9 +22,11 @@ import {
   type BatchRefreshProgress,
 } from '../lib/batchRefresh'
 import { streamBriefingRefresh } from '../lib/sse'
+import type { SlideDirection, ThemePageEntry } from '../lib/themePagination'
 import {
   ACTIVE_TOPIC_STORAGE_KEY,
   applyLiveBriefingsToThemeDetail,
+  getAdjacentThemes,
   getAllOrderedTopics,
   getStandaloneTopics,
   isSameSelection,
@@ -100,6 +102,11 @@ export function TopicWorkspace({
   const [themes, setThemes] = useState<ThemeRead[]>([])
   const [topics, setTopics] = useState<TopicRead[]>([])
   const [selection, setSelection] = useState<WorkspaceSelection | null>(null)
+  const [themeTransition, setThemeTransition] = useState<{
+    targetThemeId: number
+    entry: ThemePageEntry
+    slideDirection: SlideDirection
+  } | null>(null)
   const [topicDetail, setTopicDetail] = useState<TopicDetailRead | null>(null)
   const [themeDetail, setThemeDetail] = useState<ThemeDetailRead | null>(null)
   const [latestBriefing, setLatestBriefing] = useState<BriefingRead | null>(null)
@@ -174,9 +181,38 @@ export function TopicWorkspace({
 
   selectionRef.current = selection
 
-  const selectWorkspaceItem = useCallback((next: WorkspaceSelection | null) => {
-    setSelection((prev) => (isSameSelection(prev, next) ? prev : next))
-  }, [])
+  const selectWorkspaceItem = useCallback(
+    (
+      next: WorkspaceSelection | null,
+      transition: { entry: ThemePageEntry; slideDirection: SlideDirection } | null = null,
+    ) => {
+      if (next?.kind === 'theme' && transition) {
+        setThemeTransition({
+          targetThemeId: next.id,
+          entry: transition.entry,
+          slideDirection: transition.slideDirection,
+        })
+      } else {
+        setThemeTransition(null)
+      }
+      setSelection((prev) => (isSameSelection(prev, next) ? prev : next))
+    },
+    [],
+  )
+
+  const handleNavigateAdjacentTheme = useCallback(
+    (targetThemeId: number, direction: 'next' | 'prev') => {
+      selectWorkspaceItem(
+        { kind: 'theme', id: targetThemeId },
+        {
+          entry: direction === 'next' ? 'start' : 'end',
+          slideDirection: direction,
+        },
+      )
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    },
+    [selectWorkspaceItem],
+  )
 
   const selectedTopicId = selection?.kind === 'topic' ? selection.id : null
   const selectedThemeId = selection?.kind === 'theme' ? selection.id : null
@@ -1151,6 +1187,15 @@ export function TopicWorkspace({
     isBatchRefreshing &&
     displayedThemeDetail !== null &&
     (batchThemeId === null || batchThemeId === displayedThemeDetail.id)
+  const adjacentThemes =
+    displayedThemeDetail !== null
+      ? getAdjacentThemes(themes, displayedThemeDetail.id)
+      : { prev: null, next: null, index: -1, total: themes.length }
+  const activeThemeTransition =
+    displayedThemeDetail !== null &&
+    themeTransition?.targetThemeId === displayedThemeDetail.id
+      ? themeTransition
+      : null
 
   return (
     <div className="flex items-start gap-6 lg:gap-8">
@@ -1501,6 +1546,22 @@ export function TopicWorkspace({
             onCancelSectionStream={() => cancelActiveStream(false)}
             onOpenPublicThemeSlug={onOpenPublicThemeSlug}
             onCopyFallback={(url) => setNoticeMessage(`Lien public : ${url}`)}
+            entryPage={activeThemeTransition?.entry ?? 'saved'}
+            entrySlideDirection={activeThemeTransition?.slideDirection ?? null}
+            prevTheme={adjacentThemes.prev}
+            nextTheme={adjacentThemes.next}
+            themePosition={adjacentThemes.index >= 0 ? adjacentThemes.index + 1 : undefined}
+            totalThemes={adjacentThemes.total}
+            onNavigatePrevTheme={
+              adjacentThemes.prev
+                ? () => handleNavigateAdjacentTheme(adjacentThemes.prev!.id, 'prev')
+                : undefined
+            }
+            onNavigateNextTheme={
+              adjacentThemes.next
+                ? () => handleNavigateAdjacentTheme(adjacentThemes.next!.id, 'next')
+                : undefined
+            }
           />
         )}
 

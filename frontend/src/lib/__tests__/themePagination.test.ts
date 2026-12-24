@@ -6,6 +6,7 @@ import {
   getAdjacentPageKeys,
   loadSavedThemePageKey,
   resolveActivePageKey,
+  resolveEntryPageKey,
   resolveHorizontalSwipe,
   resolveSlideDirection,
   saveThemePageKey,
@@ -123,5 +124,24 @@ describe('themePagination helpers', () => {
     // Corrupted JSON falls back cleanly
     storage.setItem(buildThemePageStorageKey('public:broken'), '{bad-json')
     expect(loadSavedThemePageKey('public:broken', strPages, storage)).toBe(OVERVIEW_PAGE_KEY)
+  })
+
+  it('resolves entry page keys for saved, start, and end transitions', () => {
+    const storage = createMemoryStorage()
+    const paged = buildThemePageKeys([11, 12, 13])
+    const single = buildThemePageKeys([42])
+
+    saveThemePageKey('private:2', 12, storage)
+
+    expect(resolveEntryPageKey('private:2', paged, 'saved', storage)).toBe(12)
+    expect(resolveEntryPageKey('private:2', paged, 'start', storage)).toBe(OVERVIEW_PAGE_KEY)
+    expect(resolveEntryPageKey('private:2', paged, 'end', storage)).toBe(13)
+
+    // Single-section theme lands directly on its sole subtopic regardless of start/end
+    expect(resolveEntryPageKey('private:3', single, 'start', storage)).toBe(42)
+    expect(resolveEntryPageKey('private:3', single, 'end', storage)).toBe(42)
+
+    // Empty theme falls back cleanly to overview
+    expect(resolveEntryPageKey('private:4', [], 'end', storage)).toBe(OVERVIEW_PAGE_KEY)
   })
 })

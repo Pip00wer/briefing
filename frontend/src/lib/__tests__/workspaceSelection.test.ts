@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   applyLiveBriefingsToThemeDetail,
   computeTopicMovePosition,
+  getAdjacentThemes,
   getAllOrderedTopics,
   getStandaloneTopics,
   moveItemByDirection,
@@ -209,5 +210,46 @@ describe('workspaceSelection helpers', () => {
     expect(computeTopicMovePosition(group, 99, { kind: 'item', targetTopicId: 20, placement: 'before' })).toBe(1)
     expect(computeTopicMovePosition(group, 99, { kind: 'item', targetTopicId: 20, placement: 'after' })).toBe(2)
     expect(computeTopicMovePosition([], 99, { kind: 'end' })).toBe(0)
+  })
+
+  it('computes previous and next themes in sidebar order without looping', () => {
+    const t1 = makeTheme(1, 'Politique', [], 0)
+    const t2 = makeTheme(2, 'Tech & IA', [], 1)
+    const t3 = makeTheme(3, 'Économie', [], 2)
+
+    expect(getAdjacentThemes([t1, t2, t3], 1)).toEqual({
+      prev: null,
+      next: { id: 2, name: 'Tech & IA' },
+      index: 0,
+      total: 3,
+    })
+
+    expect(getAdjacentThemes([t1, t2, t3], 2)).toEqual({
+      prev: { id: 1, name: 'Politique' },
+      next: { id: 3, name: 'Économie' },
+      index: 1,
+      total: 3,
+    })
+
+    expect(getAdjacentThemes([t1, t2, t3], 3)).toEqual({
+      prev: { id: 2, name: 'Tech & IA' },
+      next: null,
+      index: 2,
+      total: 3,
+    })
+
+    expect(getAdjacentThemes([t1], 1)).toEqual({
+      prev: null,
+      next: null,
+      index: 0,
+      total: 1,
+    })
+
+    expect(getAdjacentThemes([t1, t2], 999)).toEqual({
+      prev: null,
+      next: null,
+      index: -1,
+      total: 2,
+    })
   })
 })

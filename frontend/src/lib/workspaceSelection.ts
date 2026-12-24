@@ -11,6 +11,36 @@ export type WorkspaceSelection =
   | { kind: 'theme'; id: number }
   | { kind: 'topic'; id: number }
 
+export interface AdjacentThemeSummary {
+  id: number
+  name: string
+}
+
+export interface AdjacentThemes {
+  prev: AdjacentThemeSummary | null
+  next: AdjacentThemeSummary | null
+  index: number
+  total: number
+}
+
+export function getAdjacentThemes(
+  themes: readonly Pick<ThemeRead, 'id' | 'name'>[],
+  currentThemeId: number,
+): AdjacentThemes {
+  const index = themes.findIndex((theme) => theme.id === currentThemeId)
+  if (index === -1) {
+    return { prev: null, next: null, index: -1, total: themes.length }
+  }
+  const prevTheme = index > 0 ? themes[index - 1] : null
+  const nextTheme = index < themes.length - 1 ? themes[index + 1] : null
+  return {
+    prev: prevTheme ? { id: prevTheme.id, name: prevTheme.name } : null,
+    next: nextTheme ? { id: nextTheme.id, name: nextTheme.name } : null,
+    index,
+    total: themes.length,
+  }
+}
+
 export const ACTIVE_SELECTION_STORAGE_KEY = 'briefing-active-selection'
 export const ACTIVE_TOPIC_STORAGE_KEY = 'briefing-active-topic-id'
 
