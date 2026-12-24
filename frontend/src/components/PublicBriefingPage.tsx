@@ -37,30 +37,9 @@ export function PublicBriefingPage({
 
   return (
     <div>
-      <div
-        className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs"
-        style={{
-          borderColor: 'var(--border-rule)',
-          backgroundColor: 'var(--bg-subtle)',
-          color: 'var(--ink-secondary)',
-        }}
-      >
-        <div className="flex items-center gap-2">
-          <GlobeIcon className="h-4 w-4" style={{ color: 'var(--accent)' }} />
-          <span>Édition publique en lecture seule</span>
-        </div>
-        <button
-          type="button"
-          onClick={onNavigateHome}
-          className="font-medium underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
-        >
-          Ouvrir mon espace Briefing
-        </button>
-      </div>
-
       {loading && (
         <div
-          className="rounded-xl border px-6 py-12 text-center text-sm"
+          className="rounded-xl border px-6 py-14 text-center text-sm"
           style={{
             borderColor: 'var(--border-rule)',
             backgroundColor: 'var(--bg-surface)',
@@ -73,18 +52,18 @@ export function PublicBriefingPage({
 
       {!loading && error && (
         <div
-          className="rounded-xl border px-6 py-12 text-center"
+          className="rounded-xl border px-6 py-14 text-center"
           style={{
             borderColor: 'var(--border-rule)',
             backgroundColor: 'var(--bg-surface)',
           }}
         >
-          <p className="font-editorial text-xl font-medium">{error}</p>
+          <p className="font-display text-xl font-bold">{error}</p>
           <button
             type="button"
             onClick={onNavigateHome}
-            className="mt-4 rounded-lg border px-4 py-2 text-sm font-medium cursor-pointer"
-            style={{ borderColor: 'var(--border-rule)' }}
+            className="mt-4 rounded-lg border px-4 py-2 text-xs font-semibold cursor-pointer"
+            style={{ borderColor: 'var(--border-strong)' }}
           >
             Retour à l’accueil
           </button>
@@ -94,8 +73,22 @@ export function PublicBriefingPage({
       {!loading && !error && data && (
         <div>
           <header className="mb-6">
-            <div className="flex flex-wrap items-start justify-between gap-4">
-              <h1 className="font-editorial text-3xl font-bold tracking-tight sm:text-4xl">
+            <div className="mb-1.5 flex flex-wrap items-center gap-2 font-mono text-[10.5px] uppercase tracking-wider">
+              <span
+                className="inline-flex items-center gap-1 rounded border px-2 py-0.5 font-semibold"
+                style={{
+                  backgroundColor: 'var(--bg-subtle)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--accent)',
+                }}
+              >
+                <GlobeIcon className="h-3 w-3" />
+                <span>Édition publique</span>
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <h1 className="font-display text-3xl font-extrabold tracking-tight sm:text-4xl">
                 {data.name}
               </h1>
 
@@ -103,8 +96,7 @@ export function PublicBriefingPage({
                 type="button"
                 onClick={handleClone}
                 disabled={cloning}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
-                style={{ backgroundColor: 'var(--accent)' }}
+                className="kiosque-cta inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
               >
                 <CopyIcon className="h-3.5 w-3.5" />
                 <span>{cloning ? 'Clonage…' : 'Cloner ce sujet'}</span>
@@ -116,9 +108,9 @@ export function PublicBriefingPage({
                 role="alert"
                 className="mt-3 rounded-xl border px-4 py-2.5 text-xs"
                 style={{
-                  borderColor: 'var(--accent)',
-                  backgroundColor: 'var(--accent-soft)',
-                  color: 'var(--accent)',
+                  borderColor: 'var(--danger)',
+                  backgroundColor: 'var(--danger-soft)',
+                  color: 'var(--danger)',
                 }}
               >
                 {cloneError}
@@ -129,9 +121,9 @@ export function PublicBriefingPage({
               <div
                 className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs"
                 style={{
-                  borderColor: 'var(--border-rule)',
-                  backgroundColor: 'var(--bg-subtle)',
-                  color: 'var(--ink-secondary)',
+                  borderColor: 'var(--accent-border)',
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--ink-primary)',
                 }}
               >
                 <span>
@@ -141,7 +133,7 @@ export function PublicBriefingPage({
                 <button
                   type="button"
                   onClick={onNavigateHome}
-                  className="font-medium underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
+                  className="font-semibold underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
                 >
                   Ouvrir mon espace
                 </button>
@@ -150,7 +142,7 @@ export function PublicBriefingPage({
 
             <PublicSourcesBar
               sources={data.sources}
-              className="mt-3 flex flex-wrap items-center gap-2 text-xs"
+              className="mt-3.5 flex flex-wrap items-center gap-2 text-xs"
               style={{ color: 'var(--ink-muted)' }}
             />
           </header>

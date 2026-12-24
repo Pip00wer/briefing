@@ -25,6 +25,7 @@ interface SourcesPanelProps {
   topicId: number
   topicName?: string
   sources: SourceRead[]
+  embedded?: boolean
   onSourcesChanged: () => Promise<void>
 }
 
@@ -32,6 +33,7 @@ export function SourcesPanel({
   topicId,
   topicName,
   sources,
+  embedded = false,
   onSourcesChanged,
 }: SourcesPanelProps) {
   const [mode, setMode] = useState<SourceInputMode>('url')
@@ -264,11 +266,15 @@ export function SourcesPanel({
 
   return (
     <section
-      className="mb-6 rounded-xl border p-5"
-      style={{
-        borderColor: 'var(--border-rule)',
-        backgroundColor: 'var(--bg-surface)',
-      }}
+      className={embedded ? '' : 'mb-6 rounded-xl border p-5'}
+      style={
+        embedded
+          ? undefined
+          : {
+              borderColor: 'var(--border-rule)',
+              backgroundColor: 'var(--bg-surface)',
+            }
+      }
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -375,8 +381,7 @@ export function SourcesPanel({
               <button
                 type="submit"
                 disabled={submitting}
-                className="w-full rounded-lg px-3 py-2 text-sm font-medium text-white transition-opacity disabled:opacity-50 cursor-pointer"
-                style={{ backgroundColor: 'var(--accent)' }}
+                className="kiosque-cta w-full rounded-lg px-3 py-2 text-xs font-bold disabled:opacity-50 cursor-pointer"
               >
                 {submitting ? 'Ajout…' : 'Ajouter'}
               </button>
@@ -442,8 +447,7 @@ export function SourcesPanel({
               <button
                 type="submit"
                 disabled={submitting}
-                className="w-full rounded-lg px-3 py-2 text-sm font-medium text-white transition-opacity disabled:opacity-50 cursor-pointer"
-                style={{ backgroundColor: 'var(--accent)' }}
+                className="kiosque-cta w-full rounded-lg px-3 py-2 text-xs font-bold disabled:opacity-50 cursor-pointer"
               >
                 {submitting ? 'Ajout…' : 'Ajouter'}
               </button>
@@ -512,8 +516,7 @@ export function SourcesPanel({
               <button
                 type="submit"
                 disabled={discovering}
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium text-white transition-opacity disabled:opacity-50 cursor-pointer"
-                style={{ backgroundColor: 'var(--accent)' }}
+                className="kiosque-cta inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold disabled:opacity-50 cursor-pointer"
               >
                 <SearchIcon className="h-3.5 w-3.5" />
                 <span>{discovering ? 'Recherche…' : 'Découvrir des sources'}</span>
@@ -689,8 +692,7 @@ export function SourcesPanel({
                         <button
                           type="submit"
                           disabled={savingId === src.id}
-                          className="rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
-                          style={{ backgroundColor: 'var(--accent)' }}
+                          className="kiosque-cta rounded-lg px-3 py-1.5 text-xs font-bold disabled:opacity-50 cursor-pointer"
                         >
                           {savingId === src.id ? 'Enregistrement…' : 'Enregistrer'}
                         </button>

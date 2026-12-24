@@ -9,6 +9,7 @@ import type { AIModelInfoRead, AIModelsOverviewRead } from '../types/api'
 import { AlertTriangleIcon, RefreshIcon } from './Icons'
 
 interface ModelsPanelProps {
+  embedded?: boolean
   onClose: () => void
   onOverviewUpdated?: (overview: AIModelsOverviewRead) => void
 }
@@ -103,7 +104,7 @@ function isModelAtOrAboveAnyLimit(model: AIModelInfoRead | undefined): boolean {
   )
 }
 
-export function ModelsPanel({ onClose, onOverviewUpdated }: ModelsPanelProps) {
+export function ModelsPanel({ embedded = false, onClose, onOverviewUpdated }: ModelsPanelProps) {
   const [overview, setOverview] = useState<AIModelsOverviewRead | null>(null)
   const [loading, setLoading] = useState(true)
   const [refreshingList, setRefreshingList] = useState(false)
@@ -285,24 +286,35 @@ export function ModelsPanel({ onClose, onOverviewUpdated }: ModelsPanelProps) {
 
   return (
     <section aria-label="Modèles IA et consommation">
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b pb-4" style={{ borderColor: 'var(--border-rule)' }}>
-        <div>
-          <h1 className="font-editorial text-2xl font-bold tracking-tight">
-            Modèles IA &amp; Quotas
-          </h1>
+      <div
+        className={`mb-5 flex flex-wrap items-center justify-between gap-3 ${
+          embedded ? '' : 'border-b pb-4'
+        }`}
+        style={embedded ? undefined : { borderColor: 'var(--border-rule)' }}
+      >
+        {!embedded ? (
+          <div>
+            <h1 className="font-display text-2xl font-bold tracking-tight">
+              Modèles IA &amp; Quotas
+            </h1>
+            <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
+              Modèles Gemini disponibles via votre clé API · Suivi local RPM / TPM / RPD
+            </p>
+          </div>
+        ) : (
           <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-            Modèles Gemini disponibles via votre clé API · Suivi local RPM / TPM / RPD
+            Modèles Gemini disponibles · Suivi local RPM / TPM / RPD
           </p>
-        </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => void loadModels(true)}
             disabled={loading || refreshingList}
-            className="inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-opacity disabled:opacity-50 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-opacity disabled:opacity-50 cursor-pointer"
             style={{
-              borderColor: 'var(--border-rule)',
+              borderColor: 'var(--border-strong)',
               backgroundColor: 'var(--bg-surface)',
               color: 'var(--ink-primary)',
             }}
@@ -311,18 +323,20 @@ export function ModelsPanel({ onClose, onOverviewUpdated }: ModelsPanelProps) {
             <span>{refreshingList ? 'Actualisation…' : 'Actualiser la liste'}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border px-3.5 py-1.5 text-xs font-medium cursor-pointer"
-            style={{
-              borderColor: 'var(--border-rule)',
-              backgroundColor: 'var(--bg-surface)',
-              color: 'var(--ink-secondary)',
-            }}
-          >
-            Retour aux briefings
-          </button>
+          {!embedded && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border px-3.5 py-1.5 text-xs font-medium cursor-pointer"
+              style={{
+                borderColor: 'var(--border-strong)',
+                backgroundColor: 'var(--bg-surface)',
+                color: 'var(--ink-secondary)',
+              }}
+            >
+              Retour aux briefings
+            </button>
+          )}
         </div>
       </div>
 
@@ -506,8 +520,7 @@ export function ModelsPanel({ onClose, onOverviewUpdated }: ModelsPanelProps) {
                 <button
                   type="submit"
                   disabled={savingSelection || !selectionDirty}
-                  className="w-full rounded-lg px-3 py-2 text-sm font-medium text-white transition-opacity disabled:opacity-45 cursor-pointer"
-                  style={{ backgroundColor: 'var(--accent)' }}
+                  className="kiosque-cta w-full rounded-lg px-3 py-2 text-xs font-bold disabled:opacity-45 cursor-pointer"
                 >
                   {savingSelection ? 'Enreg…' : 'Enregistrer'}
                 </button>
@@ -555,8 +568,11 @@ export function ModelsPanel({ onClose, onOverviewUpdated }: ModelsPanelProps) {
                         </code>
                         {isPrimary && (
                           <span
-                            className="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-white"
-                            style={{ backgroundColor: 'var(--accent)' }}
+                            className="rounded px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider"
+                            style={{
+                              backgroundColor: 'var(--accent-acid)',
+                              color: 'var(--accent-acid-ink)',
+                            }}
                           >
                             Principal
                           </span>
@@ -736,8 +752,7 @@ export function ModelsPanel({ onClose, onOverviewUpdated }: ModelsPanelProps) {
                         <button
                           type="submit"
                           disabled={savingLimits}
-                          className="flex-1 rounded-md px-2.5 py-1.5 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
-                          style={{ backgroundColor: 'var(--accent)' }}
+                          className="kiosque-cta flex-1 rounded-md px-2.5 py-1.5 text-xs font-bold disabled:opacity-50 cursor-pointer"
                         >
                           {savingLimits ? 'Enreg…' : 'Sauver'}
                         </button>

@@ -14,15 +14,19 @@ export function PublicSourcesBar({ sources, className, style }: PublicSourcesBar
 
   return (
     <div className={className} style={style}>
-      <span>Sources publiques :</span>
+      <span className="font-mono text-[10.5px] uppercase tracking-wider">Sources :</span>
       {sources.map((src) => (
         <SafeExternalLink
           key={src.id}
           url={src.url}
-          className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 transition-colors hover:text-[var(--accent)]"
+          className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[11px] transition-colors hover:text-[var(--accent)]"
+          style={{
+            backgroundColor: 'var(--bg-subtle)',
+            color: 'var(--ink-secondary)',
+          }}
         >
           <span>{src.title || extractHostname(src.url)}</span>
-          <ExternalLinkIcon className="h-3 w-3" />
+          <ExternalLinkIcon className="h-2.5 w-2.5" />
         </SafeExternalLink>
       ))}
     </div>
