@@ -4,29 +4,86 @@
 
 @layer base {
   :root {
-    --bg-paper: #faf8f4;
+    /* Kiosque Acidulé — Clair (Pierre mate + Blanc pur + Canard profond + Chartreuse) */
+    --bg-paper: #ecece5;
+    --bg-nav: #f6f6f1;
     --bg-surface: #ffffff;
-    --bg-subtle: #f3efe6;
-    --border-rule: #e4ddd0;
-    --ink-primary: #1c1a17;
-    --ink-secondary: #4a453e;
-    --ink-muted: #70695e;
-    --accent: #943925;
-    --accent-soft: #f6e9e6;
-    --font-editorial: "Iowan Old Style", "Charter", "Palatino Linotype", Georgia, Cambria, serif;
-    --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --bg-surface-hover: #fafaf7;
+    --bg-subtle: #e2e3da;
+    --border-rule: #d5d6cd;
+    --border-strong: #b6b8ae;
+
+    --ink-primary: #131614;
+    --ink-secondary: #464e4a;
+    --ink-muted: #6d7671;
+
+    --accent: #0b6e5c;
+    --accent-soft: rgba(11, 110, 92, 0.1);
+    --accent-border: rgba(11, 110, 92, 0.34);
+    --accent-acid: #c9f24a;
+    --accent-acid-ink: #0d2620;
+
+    --cta-bg: #0b6e5c;
+    --cta-ink: #ffffff;
+    --cta-shadow: #131614;
+
+    --hero-bg: #0d3b34;
+    --hero-border: #0d3b34;
+    --hero-ink: #f4f7f4;
+    --hero-ink-2: #bfd6ce;
+    --hero-muted: #8cb2a8;
+    --hero-divider: rgba(255, 255, 255, 0.15);
+
+    --danger: #b91c1c;
+    --danger-soft: rgba(185, 28, 28, 0.1);
+    --warning: #b45309;
+
+    --card-shadow: 3px 3px 0 rgba(19, 22, 20, 0.09);
+    --popover-shadow: 0 14px 32px rgba(19, 22, 20, 0.14);
+
+    --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    --font-editorial: var(--font-display);
+    --font-sans: "Instrument Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
 
   .dark {
-    --bg-paper: #141311;
-    --bg-surface: #1c1a17;
-    --bg-subtle: #24211d;
-    --border-rule: #322e27;
-    --ink-primary: #ede8df;
-    --ink-secondary: #ccc4b8;
-    --ink-muted: #9b9386;
-    --accent: #df856f;
-    --accent-soft: #2e201d;
+    /* Kiosque Acidulé — Sombre (Pin charbon mat + Canard profond + Chartreuse électrique) */
+    --bg-paper: #0d1412;
+    --bg-nav: #111a18;
+    --bg-surface: #141f1c;
+    --bg-surface-hover: #192723;
+    --bg-subtle: #1b2925;
+    --border-rule: #22332e;
+    --border-strong: #314942;
+
+    --ink-primary: #eef2ec;
+    --ink-secondary: #a5b5af;
+    --ink-muted: #6c8079;
+
+    --accent: #49cca9;
+    --accent-soft: rgba(73, 204, 169, 0.12);
+    --accent-border: rgba(73, 204, 169, 0.36);
+    --accent-acid: #c9f24a;
+    --accent-acid-ink: #0d1d17;
+
+    --cta-bg: #c9f24a;
+    --cta-ink: #0d1d17;
+    --cta-shadow: #49cca9;
+
+    --hero-bg: #0e3830;
+    --hero-border: #1a5449;
+    --hero-ink: #f3f7f3;
+    --hero-ink-2: #bdd4cc;
+    --hero-muted: #84aa9f;
+    --hero-divider: rgba(255, 255, 255, 0.14);
+
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.12);
+    --warning: #fbbf24;
+
+    --card-shadow: 3px 3px 0 rgba(0, 0, 0, 0.45);
+    --popover-shadow: 0 18px 40px rgba(0, 0, 0, 0.52);
   }
 
   html {
@@ -42,18 +99,192 @@
     min-height: 100vh;
     background-color: var(--bg-paper);
     color: var(--ink-primary);
-    transition: background-color 150ms ease, color 150ms ease;
+    transition: background-color 180ms ease, color 180ms ease;
   }
 }
 
+.font-display,
 .font-editorial {
-  font-family: var(--font-editorial);
+  font-family: var(--font-display);
+  letter-spacing: -0.025em;
 }
 
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+/* Tactile editorial card (matte surface, offset shadow + top chartreuse sweep on hover) */
+.kiosque-card {
+  position: relative;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-rule);
+  border-radius: 10px;
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 150ms ease,
+    background-color 150ms ease,
+    box-shadow 180ms ease,
+    opacity 180ms ease;
+}
+
+.kiosque-card::after {
+  content: "";
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  top: -1px;
+  height: 2px;
+  background-color: var(--accent-acid);
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.kiosque-card:hover {
+  transform: translate(-1px, -2px);
+  border-color: var(--border-strong);
+  box-shadow: var(--card-shadow);
+}
+
+.kiosque-card:hover::after {
+  transform: scaleX(1);
+}
+
+/* Signature deep duck-teal Hero surface with 4px chartreuse spine */
+.kiosque-hero {
+  background-color: var(--hero-bg);
+  color: var(--hero-ink);
+  border: 1px solid var(--hero-border);
+  border-left: 4px solid var(--accent-acid);
+  border-radius: 10px;
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 150ms ease,
+    box-shadow 180ms ease;
+}
+
+.kiosque-hero-interactive:hover {
+  transform: translate(-1px, -2px);
+  border-color: var(--accent-acid);
+  box-shadow: var(--card-shadow);
+}
+
+/* Primary tactile CTA button (chartreuse in dark, duck-teal in light) */
+.kiosque-cta {
+  background-color: var(--cta-bg);
+  color: var(--cta-ink);
+  border: 1px solid transparent;
+  transition:
+    transform 150ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 150ms ease,
+    opacity 140ms ease;
+}
+
+.kiosque-cta:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 2px 2px 0 var(--cta-shadow);
+}
+
+.kiosque-cta:active:not(:disabled) {
+  transform: translate(0, 0);
+  box-shadow: none;
+}
+
+.kiosque-cta .kiosque-spin {
+  transition: transform 320ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.kiosque-cta:hover:not(:disabled) .kiosque-spin {
+  transform: rotate(180deg);
+}
+
+/* Equalizer live refresh bars */
+@keyframes kiosque-eq-bounce {
+  0%,
+  100% {
+    transform: scaleY(0.32);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.kiosque-eq {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 11px;
+}
+
+.kiosque-eq span {
+  width: 2px;
+  height: 100%;
+  border-radius: 1px;
+  background-color: var(--accent-acid);
+  transform-origin: bottom;
+  animation: kiosque-eq-bounce 700ms ease-in-out infinite;
+}
+
+.kiosque-eq span:nth-child(2) {
+  animation-delay: 160ms;
+}
+
+.kiosque-eq span:nth-child(3) {
+  animation-delay: 320ms;
+}
+
+/* Crisp popover & slide-over animations */
+@keyframes kiosque-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-5px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.kiosque-pop {
+  animation: kiosque-pop-in 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes kiosque-drawer-right {
+  from {
+    opacity: 0.4;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes kiosque-drawer-left {
+  from {
+    opacity: 0.4;
+    transform: translateX(-24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.kiosque-drawer-right {
+  animation: kiosque-drawer-right 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.kiosque-drawer-left {
+  animation: kiosque-drawer-left 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Theme editorial page slide transitions */
 @keyframes theme-page-from-right {
   from {
-    opacity: 0.3;
-    transform: translateX(22px);
+    opacity: 0.35;
+    transform: translateX(18px);
   }
   to {
     opacity: 1;
@@ -63,8 +294,8 @@
 
 @keyframes theme-page-from-left {
   from {
-    opacity: 0.3;
-    transform: translateX(-22px);
+    opacity: 0.35;
+    transform: translateX(-18px);
   }
   to {
     opacity: 1;
@@ -73,14 +304,42 @@
 }
 
 .theme-page-enter-next {
-  animation: theme-page-from-right 190ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: theme-page-from-right 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .theme-page-enter-prev {
-  animation: theme-page-from-left 190ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: theme-page-from-left 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Hide scrollbars cleanly on horizontal pill tracks */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .kiosque-card,
+  .kiosque-card::after,
+  .kiosque-hero,
+  .kiosque-cta,
+  .kiosque-cta .kiosque-spin {
+    transition: none;
+  }
+
+  .kiosque-card:hover,
+  .kiosque-hero-interactive:hover,
+  .kiosque-cta:hover:not(:disabled) {
+    transform: none;
+  }
+
+  .kiosque-eq span,
+  .kiosque-pop,
+  .kiosque-drawer-right,
+  .kiosque-drawer-left,
   .theme-page-enter-next,
   .theme-page-enter-prev {
     animation: none;
