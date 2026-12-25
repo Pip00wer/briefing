@@ -9,6 +9,10 @@ interface BriefingCardItemProps {
   index: number
   isRead?: boolean
   onToggleRead?: () => void
+  expanded?: boolean
+  onToggleExpand?: () => void
+  fullWidth?: boolean
+  alignSelfStart?: boolean
 }
 
 export function BriefingCardItem({
@@ -16,16 +20,22 @@ export function BriefingCardItem({
   index,
   isRead = false,
   onToggleRead,
+  expanded: controlledExpanded,
+  onToggleExpand,
+  fullWidth = false,
+  alignSelfStart = false,
 }: BriefingCardItemProps) {
-  const [expanded, setExpanded] = useState(false)
+  const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false)
+  const expanded = controlledExpanded ?? uncontrolledExpanded
+  const handleToggleExpand = onToggleExpand ?? (() => setUncontrolledExpanded((prev) => !prev))
   const issueNumber = String(index + 1).padStart(2, '0')
   const hasAnyPaywall = card.has_paywall || card.sources.some((s) => s.is_paywalled)
 
   return (
     <article
       className={`kiosque-card flex flex-col justify-between p-4 sm:p-5 ${
-        expanded ? 'md:col-span-2' : ''
-      } ${isRead ? 'opacity-55' : ''}`}
+        fullWidth ? 'md:col-span-2' : ''
+      } ${alignSelfStart ? 'md:self-start' : ''} ${isRead ? 'opacity-55' : ''}`}
       style={{
         borderColor: expanded ? 'var(--accent)' : undefined,
       }}
@@ -114,7 +124,7 @@ export function BriefingCardItem({
       >
         <button
           type="button"
-          onClick={() => setExpanded((prev) => !prev)}
+          onClick={handleToggleExpand}
           aria-expanded={expanded}
           className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11.5px] font-semibold transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
           style={{
