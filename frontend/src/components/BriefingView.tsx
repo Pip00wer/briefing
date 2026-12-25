@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { getBriefingCardLayout } from '../lib/briefingCardLayout'
 import { getReadCardIndices, toggleReadCard } from '../lib/readState'
 import { formatEditionDate } from '../lib/security'
 import type { BriefingCard, BriefingRead } from '../types/api'
@@ -28,6 +29,10 @@ export function BriefingView({
   const [readIndices, setReadIndices] = useState<Set<number>>(() =>
     briefingId !== null && enableReadTracking ? getReadCardIndices(briefingId) : new Set(),
   )
+  const [expandedIndices, setExpandedIndices] = useState<Set<number>>(() => new Set())
+
+  const showStreamingCards = isStreaming && streamingCards.length > 0
+  const cardsToRender = showStreamingCards ? streamingCards : (briefing?.cards ?? [])
 
   useEffect(() => {
     if (briefingId !== null && enableReadTracking) {
@@ -37,14 +42,27 @@ export function BriefingView({
     }
   }, [briefingId, enableReadTracking])
 
+  useEffect(() => {
+    setExpandedIndices(new Set())
+  }, [briefingId, showStreamingCards])
+
   const handleToggleRead = (cardIdx: number) => {
     if (briefingId === null || !enableReadTracking) return
     const next = toggleReadCard(briefingId, cardIdx)
     setReadIndices(new Set(next))
   }
 
-  const showStreamingCards = isStreaming && streamingCards.length > 0
-  const cardsToRender = showStreamingCards ? streamingCards : (briefing?.cards ?? [])
+  const handleToggleExpand = (cardIdx: number) => {
+    setExpandedIndices((prev) => {
+      const next = new Set(prev)
+      if (next.has(cardIdx)) {
+        next.delete(cardIdx)
+      } else {
+        next.add(cardIdx)
+      }
+      return next
+    })
+  }
 
   if (!briefing && !showStreamingCards) {
     return (
@@ -153,23 +171,30 @@ export function BriefingView({
       <div
         className={`grid grid-cols-1 gap-3.5 ${isSingleCard ? '' : 'md:grid-cols-2'}`}
       >
-        {cardsToRender.map((card, idx) => (
-          <BriefingCardItem
-            key={`${card.title}-${idx}`}
-            card={card}
-            index={idx}
-            isRead={
-              !showStreamingCards && enableReadTracking && briefingId !== null
-                ? readIndices.has(idx)
-                : false
-            }
-            onToggleRead={
-              !showStreamingCards && enableReadTracking && briefingId !== null
-                ? () => handleToggleRead(idx)
-                : undefined
-            }
-          />
-        ))}
+        {cardsToRender.map((card, idx) => {
+          const layout = getBriefingCardLayout(cardsToRender.length, idx, expandedIndices)
+          return (
+            <BriefingCardItem
+              key={`${card.title}-${idx}`}
+              card={card}
+              index={idx}
+              expanded={expandedIndices.has(idx)}
+              onToggleExpand={() => handleToggleExpand(idx)}
+              fullWidth={layout.isFullWidth}
+              alignSelfStart={layout.alignSelfStart}
+              isRead={
+                !showStreamingCards && enableReadTracking && briefingId !== null
+                  ? readIndices.has(idx)
+                  : false
+              }
+              onToggleRead={
+                !showStreamingCards && enableReadTracking && briefingId !== null
+                  ? () => handleToggleRead(idx)
+                  : undefined
+              }
+            />
+          )
+        })}
       </div>
     </section>
   )
