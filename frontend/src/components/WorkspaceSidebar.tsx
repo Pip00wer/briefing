@@ -69,6 +69,7 @@ interface WorkspaceSidebarProps {
   themes: ThemeRead[]
   standaloneTopics: TopicRead[]
   selection: WorkspaceSelection | null
+  activeThemeSectionId?: number | null
   embedded?: boolean
   collapsed?: boolean
   mobileOpen?: boolean
@@ -101,6 +102,7 @@ export function WorkspaceSidebar({
   themes,
   standaloneTopics,
   selection,
+  activeThemeSectionId = null,
   embedded = false,
   collapsed = false,
   mobileOpen = false,
@@ -809,7 +811,10 @@ export function WorkspaceSidebar({
 
                         {theme.topics.map((subtopic, subIdx) => {
                           const isSubSelected =
-                            selection?.kind === 'topic' && selection.id === subtopic.id
+                            (selection?.kind === 'topic' && selection.id === subtopic.id) ||
+                            (selection?.kind === 'theme' &&
+                              selection.id === theme.id &&
+                              activeThemeSectionId === subtopic.id)
                           const isSubDragged =
                             draggedItem?.kind === 'topic' && draggedItem.id === subtopic.id
                           const isSubBefore =

@@ -24,7 +24,11 @@ import {
 import type { CommandActionId } from '../lib/commandPalette'
 import { formatShortDate } from '../lib/security'
 import { streamBriefingRefresh } from '../lib/sse'
-import type { SlideDirection, ThemePageEntry } from '../lib/themePagination'
+import {
+  saveThemePageKey,
+  type SlideDirection,
+  type ThemePageEntry,
+} from '../lib/themePagination'
 import {
   ACTIVE_TOPIC_STORAGE_KEY,
   applyLiveBriefingsToThemeDetail,
@@ -112,7 +116,7 @@ export function TopicWorkspace({
   const [selection, setSelection] = useState<WorkspaceSelection | null>(null)
   const [themeTransition, setThemeTransition] = useState<{
     targetThemeId: number
-    entry: ThemePageEntry
+    entry: ThemePageEntry<number>
     slideDirection: SlideDirection
   } | null>(null)
   const [topicDetail, setTopicDetail] = useState<TopicDetailRead | null>(null)
@@ -143,7 +147,7 @@ export function TopicWorkspace({
 
   // Topic settings & UI drawers / overlays
   const [topicConfigOpen, setTopicConfigOpen] = useState(false)
-  const [copiedPublicUrl, setCopiedPublicUrl] = useState(false)
+  const [copiedPublicUrlTopicId, setCopiedPublicUrlTopicId] = useState<number | null>(null)
   const [updatingTopicMeta, setUpdatingTopicMeta] = useState(false)
   const [updatingThemeMeta, setUpdatingThemeMeta] = useState(false)
 
@@ -151,8 +155,11 @@ export function TopicWorkspace({
   const [sommaireOpen, setSommaireOpen] = useState(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
   const [refreshDetailsOpen, setRefreshDetailsOpen] = useState(false)
-  const [showSources, setShowSources] = useState(false)
-  const [showHistory, setShowHistory] = useState(false)
+  const [activeDrawer, setActiveDrawer] = useState<{
+    kind: 'sources' | 'history'
+    topicId: number
+  } | null>(null)
+  const [activeThemeSectionId, setActiveThemeSectionId] = useState<number | null>(null)
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0)
 
   // SSE streaming & batch refresh state
@@ -185,13 +192,14 @@ export function TopicWorkspace({
   const selectionRef = useRef<WorkspaceSelection | null>(selection)
   const topicLoadSeqRef = useRef(0)
   const themeLoadSeqRef = useRef(0)
+  const pageEntryNonceRef = useRef(0)
 
   selectionRef.current = selection
 
   const selectWorkspaceItem = useCallback(
     (
       next: WorkspaceSelection | null,
-      transition: { entry: ThemePageEntry; slideDirection: SlideDirection } | null = null,
+      transition: { entry: ThemePageEntry<number>; slideDirection: SlideDirection } | null = null,
     ) => {
       if (next?.kind === 'theme' && transition) {
         setThemeTransition({
@@ -206,6 +214,42 @@ export function TopicWorkspace({
     },
     [],
   )
+
+  const openThemeAtSubtopic = useCallback(
+    (themeId: number, topicId: number) => {
+      const nonce = ++pageEntryNonceRef.current
+      saveThemePageKey(`private:${themeId}`, topicId)
+      selectWorkspaceItem(
+        { kind: 'theme', id: themeId },
+        {
+          entry: { page: topicId, nonce },
+          slideDirection: null,
+        },
+      )
+    },
+    [selectWorkspaceItem],
+  )
+
+  const selectFromNavigation = useCallback(
+    (next: WorkspaceSelection) => {
+      setActiveDrawer(null)
+      setArchivedBriefing(null)
+      if (next.kind === 'topic') {
+        const matched = topics.find((item) => item.id === next.id)
+        if (matched && matched.theme_id !== null) {
+          openThemeAtSubtopic(matched.theme_id, matched.id)
+          return
+        }
+      }
+      selectWorkspaceItem(next)
+    },
+    [topics, openThemeAtSubtopic, selectWorkspaceItem],
+  )
+
+  const handleActiveThemeSectionChange = useCallback((topicId: number | null) => {
+    setActiveThemeSectionId(topicId)
+    setArchivedBriefing((prev) => (prev && prev.topic_id !== topicId ? null : prev))
+  }, [])
 
   const handleNavigateAdjacentTheme = useCallback(
     (targetThemeId: number, direction: 'next' | 'prev') => {
@@ -357,12 +401,13 @@ export function TopicWorkspace({
       setErrorEvent(null)
     }
     setTopicConfigOpen(false)
-    setCopiedPublicUrl(false)
+    setCopiedPublicUrlTopicId(null)
 
     if (selectedTopicId !== null) {
       setThemeDetail(null)
       setThemeLoadErrorId(null)
       setLoadingThemeDetail(false)
+      setActiveThemeSectionId(null)
       loadTopicData(selectedTopicId)
       return
     }
@@ -376,6 +421,7 @@ export function TopicWorkspace({
     } else {
       setThemeDetail(null)
       setThemeLoadErrorId(null)
+      setActiveThemeSectionId(null)
     }
   }, [
     selectedTopicId,
@@ -422,12 +468,12 @@ export function TopicWorkspace({
     setShowNewTopicForm(true)
   }
 
-  const handleOpenSubtopic = (topicId: number, options?: { openSources?: boolean }) => {
-    if (options?.openSources) {
-      setShowSources(true)
-      setShowHistory(false)
-    }
-    selectWorkspaceItem({ kind: 'topic', id: topicId })
+  const handleOpenSectionSources = (topicId: number) => {
+    setActiveDrawer({ kind: 'sources', topicId })
+  }
+
+  const handleOpenSectionHistory = (topicId: number) => {
+    setActiveDrawer({ kind: 'history', topicId })
   }
 
   const handleCreateTheme = async (e: React.FormEvent) => {
@@ -467,8 +513,16 @@ export function TopicWorkspace({
       setNewTopicName('')
       setNewTopicPublic(false)
       setShowNewTopicForm(false)
-      await refreshWorkspaceLists({ kind: 'topic', id: created.id })
-      setShowSources(true)
+      if (created.theme_id !== null) {
+        openThemeAtSubtopic(created.theme_id, created.id)
+        await Promise.all([
+          refreshWorkspaceLists({ kind: 'theme', id: created.theme_id }),
+          loadThemeData(created.theme_id, { silent: true }),
+        ])
+      } else {
+        await refreshWorkspaceLists({ kind: 'topic', id: created.id })
+      }
+      setActiveDrawer({ kind: 'sources', topicId: created.id })
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : 'Impossible de créer ce sujet.')
     } finally {
@@ -487,9 +541,12 @@ export function TopicWorkspace({
       })
       setShowNewTopicForm(false)
       setShowNewThemeForm(false)
-      await refreshWorkspaceLists({ kind: 'topic', id: created.id })
-      setShowSources(true)
-      setShowHistory(false)
+      openThemeAtSubtopic(themeId, created.id)
+      await Promise.all([
+        refreshWorkspaceLists({ kind: 'theme', id: themeId }),
+        loadThemeData(themeId, { silent: true }),
+      ])
+      setActiveDrawer({ kind: 'sources', topicId: created.id })
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : 'Impossible de créer ce sous-thème.')
       throw err
@@ -696,17 +753,42 @@ export function TopicWorkspace({
     }
   }
 
-  const handleRenameTopic = async (newName: string) => {
-    if (!topicDetail) return
+  const patchLocalTopicMeta = (topicId: number, patch: Partial<TopicDetailRead>) => {
+    setTopicDetail((prev) => (prev && prev.id === topicId ? { ...prev, ...patch } : prev))
+    setThemeDetail((prev) => {
+      if (!prev) return prev
+      let matched = false
+      const sections = prev.sections.map((section) => {
+        if (section.topic.id !== topicId) return section
+        matched = true
+        return { ...section, topic: { ...section.topic, ...patch } }
+      })
+      return matched ? { ...prev, sections } : prev
+    })
+  }
+
+  const syncAfterTopicMetaChange = async () => {
+    const current = selectionRef.current
+    if (current?.kind === 'theme') {
+      await Promise.all([
+        refreshWorkspaceLists(current),
+        loadThemeData(current.id, { silent: true }),
+      ])
+    } else {
+      await refreshWorkspaceLists(current)
+    }
+  }
+
+  const handleRenameTopic = async (targetTopic: TopicDetailRead, newName: string) => {
     const trimmed = newName.trim()
     if (!trimmed) return
 
     setUpdatingTopicMeta(true)
     setGlobalError(null)
     try {
-      const updated = await updateTopic(topicDetail.id, { name: trimmed })
-      setTopicDetail((prev) => (prev ? { ...prev, name: updated.name, slug: updated.slug } : prev))
-      await refreshWorkspaceLists({ kind: 'topic', id: updated.id })
+      const updated = await updateTopic(targetTopic.id, { name: trimmed })
+      patchLocalTopicMeta(targetTopic.id, { name: updated.name, slug: updated.slug })
+      await syncAfterTopicMetaChange()
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : 'Impossible de renommer ce sujet.')
     } finally {
@@ -714,28 +796,44 @@ export function TopicWorkspace({
     }
   }
 
-  const handleToggleTopicPublic = async () => {
-    if (!topicDetail) return
-    setGlobalError(null)
-    try {
-      const updated = await updateTopic(topicDetail.id, { is_public: !topicDetail.is_public })
-      setTopicDetail((prev) => (prev ? { ...prev, is_public: updated.is_public } : prev))
-      await refreshWorkspaceLists({ kind: 'topic', id: updated.id })
-    } catch (err) {
-      setGlobalError(err instanceof Error ? err.message : 'Impossible de modifier la visibilité.')
-    }
-  }
-
-  const handleChangeTopicTheme = async (nextThemeId: number | null) => {
-    if (!topicDetail || nextThemeId === topicDetail.theme_id) return
+  const handleToggleTopicPublic = async (targetTopic: TopicDetailRead) => {
     setUpdatingTopicMeta(true)
     setGlobalError(null)
     try {
-      const updated = await updateTopic(topicDetail.id, { theme_id: nextThemeId })
-      setTopicDetail((prev) =>
-        prev ? { ...prev, theme_id: updated.theme_id, position: updated.position } : prev,
-      )
-      await refreshWorkspaceLists({ kind: 'topic', id: updated.id })
+      const updated = await updateTopic(targetTopic.id, { is_public: !targetTopic.is_public })
+      patchLocalTopicMeta(targetTopic.id, { is_public: updated.is_public })
+      await syncAfterTopicMetaChange()
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : 'Impossible de modifier la visibilité.')
+    } finally {
+      setUpdatingTopicMeta(false)
+    }
+  }
+
+  const handleChangeTopicTheme = async (
+    targetTopic: TopicDetailRead,
+    nextThemeId: number | null,
+  ) => {
+    if (nextThemeId === targetTopic.theme_id) return
+    setUpdatingTopicMeta(true)
+    setGlobalError(null)
+    try {
+      const updated = await updateTopic(targetTopic.id, { theme_id: nextThemeId })
+      patchLocalTopicMeta(targetTopic.id, {
+        theme_id: updated.theme_id,
+        position: updated.position,
+      })
+      setActiveDrawer((prev) => (prev?.topicId === targetTopic.id ? null : prev))
+      if (nextThemeId !== null) {
+        openThemeAtSubtopic(nextThemeId, updated.id)
+        await Promise.all([
+          refreshWorkspaceLists({ kind: 'theme', id: nextThemeId }),
+          loadThemeData(nextThemeId, { silent: true }),
+        ])
+      } else {
+        selectWorkspaceItem({ kind: 'topic', id: updated.id })
+        await refreshWorkspaceLists({ kind: 'topic', id: updated.id })
+      }
     } catch (err) {
       setGlobalError(
         err instanceof Error ? err.message : 'Impossible de déplacer ce sujet vers ce thème.',
@@ -745,14 +843,14 @@ export function TopicWorkspace({
     }
   }
 
-  const handleChangeTopicMaxCards = async (maxCards: 3 | 5) => {
-    if (!topicDetail || topicDetail.max_cards === maxCards) return
+  const handleChangeTopicMaxCards = async (targetTopic: TopicDetailRead, maxCards: 3 | 5) => {
+    if (targetTopic.max_cards === maxCards) return
     setUpdatingTopicMeta(true)
     setGlobalError(null)
     try {
-      const updated = await updateTopic(topicDetail.id, { max_cards: maxCards })
-      setTopicDetail((prev) => (prev ? { ...prev, max_cards: updated.max_cards } : prev))
-      await refreshWorkspaceLists({ kind: 'topic', id: updated.id })
+      const updated = await updateTopic(targetTopic.id, { max_cards: maxCards })
+      patchLocalTopicMeta(targetTopic.id, { max_cards: updated.max_cards })
+      await syncAfterTopicMetaChange()
     } catch (err) {
       setGlobalError(
         err instanceof Error ? err.message : 'Impossible de modifier le plafond de cartes.',
@@ -762,14 +860,17 @@ export function TopicWorkspace({
     }
   }
 
-  const handleChangeTopicLanguage = async (language: TopicLanguage) => {
-    if (!topicDetail || (topicDetail.language ?? 'fr') === language) return
+  const handleChangeTopicLanguage = async (
+    targetTopic: TopicDetailRead,
+    language: TopicLanguage,
+  ) => {
+    if ((targetTopic.language ?? 'fr') === language) return
     setUpdatingTopicMeta(true)
     setGlobalError(null)
     try {
-      const updated = await updateTopic(topicDetail.id, { language })
-      setTopicDetail((prev) => (prev ? { ...prev, language: updated.language } : prev))
-      await refreshWorkspaceLists({ kind: 'topic', id: updated.id })
+      const updated = await updateTopic(targetTopic.id, { language })
+      patchLocalTopicMeta(targetTopic.id, { language: updated.language })
+      await syncAfterTopicMetaChange()
     } catch (err) {
       setGlobalError(
         err instanceof Error ? err.message : 'Impossible de modifier la langue de synthèse.',
@@ -779,16 +880,16 @@ export function TopicWorkspace({
     }
   }
 
-  const handleSaveEditorialFocus = async (nextFocus: string | null) => {
-    if (!topicDetail) return
+  const handleSaveEditorialFocus = async (
+    targetTopic: TopicDetailRead,
+    nextFocus: string | null,
+  ) => {
     setUpdatingTopicMeta(true)
     setGlobalError(null)
     try {
-      const updated = await updateTopic(topicDetail.id, { editorial_focus: nextFocus })
-      setTopicDetail((prev) =>
-        prev ? { ...prev, editorial_focus: updated.editorial_focus } : prev,
-      )
-      await refreshWorkspaceLists({ kind: 'topic', id: updated.id })
+      const updated = await updateTopic(targetTopic.id, { editorial_focus: nextFocus })
+      patchLocalTopicMeta(targetTopic.id, { editorial_focus: updated.editorial_focus })
+      await syncAfterTopicMetaChange()
     } catch (err) {
       setGlobalError(
         err instanceof Error ? err.message : 'Impossible d’enregistrer la consigne éditoriale.',
@@ -798,40 +899,60 @@ export function TopicWorkspace({
     }
   }
 
-  const handleDeleteTopic = async () => {
-    if (!topicDetail || streamingTopicId !== null || isBatchRefreshingRef.current) return
+  const handleDeleteTopic = async (targetTopic: TopicDetailRead) => {
+    if (streamingTopicId !== null || isBatchRefreshingRef.current) return
     setGlobalError(null)
     try {
-      const deletingId = topicDetail.id
-      const parentThemeId = topicDetail.theme_id
+      const deletingId = targetTopic.id
+      const parentThemeId = targetTopic.theme_id
       await deleteTopic(deletingId)
-      await refreshWorkspaceLists(
-        parentThemeId !== null ? { kind: 'theme', id: parentThemeId } : null,
-      )
+      setActiveDrawer((prev) => (prev?.topicId === deletingId ? null : prev))
+      setArchivedBriefing((prev) => (prev?.topic_id === deletingId ? null : prev))
+      if (selectionRef.current?.kind === 'theme') {
+        const activeThemeId = selectionRef.current.id
+        await Promise.all([
+          refreshWorkspaceLists({ kind: 'theme', id: activeThemeId }),
+          loadThemeData(activeThemeId, { silent: true }),
+        ])
+      } else {
+        await refreshWorkspaceLists(
+          parentThemeId !== null ? { kind: 'theme', id: parentThemeId } : null,
+        )
+      }
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : 'Impossible de supprimer ce sujet.')
     }
   }
 
-  const handleCopyPublicUrl = async () => {
-    if (!topicDetail) return
-    const fullUrl = `${window.location.origin}/p/${topicDetail.slug}`
+  const handleCopyPublicUrl = async (targetTopic: TopicDetailRead) => {
+    const fullUrl = `${window.location.origin}/p/${targetTopic.slug}`
     try {
       await navigator.clipboard.writeText(fullUrl)
-      setCopiedPublicUrl(true)
-      window.setTimeout(() => setCopiedPublicUrl(false), 2000)
+      setCopiedPublicUrlTopicId(targetTopic.id)
+      window.setTimeout(() => {
+        setCopiedPublicUrlTopicId((prev) => (prev === targetTopic.id ? null : prev))
+      }, 2000)
     } catch {
       setNoticeMessage(`Lien public : ${fullUrl}`)
     }
   }
 
-  const handleSourcesChanged = async () => {
-    if (selectedTopicId === null) return
-    const [detail] = await Promise.all([
-      getTopic(selectedTopicId),
-      refreshWorkspaceLists({ kind: 'topic', id: selectedTopicId }),
-    ])
-    setTopicDetail(detail)
+  const handleSourcesChanged = async (targetTopicId: number) => {
+    const current = selectionRef.current
+    if (current?.kind === 'theme') {
+      await Promise.all([
+        loadThemeData(current.id, { silent: true }),
+        refreshWorkspaceLists(current),
+      ])
+      return
+    }
+    if (current?.kind === 'topic' && current.id === targetTopicId) {
+      const [detail] = await Promise.all([
+        getTopic(targetTopicId),
+        refreshWorkspaceLists({ kind: 'topic', id: targetTopicId }),
+      ])
+      setTopicDetail(detail)
+    }
   }
 
   const runSingleTopicStream = async (targetTopicId: number, mode: 'focus' | 'section') => {
@@ -853,6 +974,7 @@ export function TopicWorkspace({
       setNoticeMessage(null)
       setErrorEvent(null)
     } else {
+      setArchivedBriefing((prev) => (prev?.topic_id === targetTopicId ? null : prev))
       setSectionFeedback(null)
     }
     setStatusEvent({
@@ -903,13 +1025,7 @@ export function TopicWorkspace({
               doneNotice = lastStatusMsg || 'Édition en cache conservée.'
             } else {
               doneNotice = 'Nouvelle édition publiée.'
-              if (
-                mode === 'focus' &&
-                selectionRef.current?.kind === 'topic' &&
-                selectionRef.current.id === targetTopicId
-              ) {
-                setHistoryRefreshKey((prev) => prev + 1)
-              }
+              setHistoryRefreshKey((prev) => prev + 1)
             }
           },
           onError: (payload) => {
@@ -1099,11 +1215,7 @@ export function TopicWorkspace({
               )
             }
           }
-          if (
-            !payload.skipped &&
-            selectionRef.current?.kind === 'topic' &&
-            selectionRef.current.id === topicId
-          ) {
+          if (!payload.skipped) {
             setHistoryRefreshKey((prev) => prev + 1)
           }
         },
@@ -1213,6 +1325,32 @@ export function TopicWorkspace({
       : null
   const hasRefreshDetails = isAnyRefreshRunning && (statusEvent !== null || sourceEvents.length > 0)
 
+  const drawerTopic: TopicDetailRead | null =
+    activeDrawer === null
+      ? null
+      : topicDetail?.id === activeDrawer.topicId
+        ? topicDetail
+        : (displayedThemeDetail?.sections.find((s) => s.topic.id === activeDrawer.topicId)
+            ?.topic ?? null)
+
+  const drawerLatestBriefing: BriefingRead | null =
+    activeDrawer === null
+      ? null
+      : topicDetail?.id === activeDrawer.topicId
+        ? latestBriefing
+        : (displayedThemeDetail?.sections.find((s) => s.topic.id === activeDrawer.topicId)
+            ?.briefing ?? null)
+
+  const drawerSelectedBriefingId: number | null =
+    drawerTopic === null
+      ? null
+      : archivedBriefing && archivedBriefing.topic_id === drawerTopic.id
+        ? archivedBriefing.id
+        : (drawerLatestBriefing?.id ?? null)
+
+  const activeSourcesTopicId = activeDrawer?.kind === 'sources' ? activeDrawer.topicId : null
+  const activeHistoryTopicId = activeDrawer?.kind === 'history' ? activeDrawer.topicId : null
+
   const handleCancelAnyRefresh = () => {
     if (isBatchRefreshing) {
       handleCancelBatchRefresh()
@@ -1260,11 +1398,7 @@ export function TopicWorkspace({
         activeStreamLabel={activeStreamTopicName}
         refreshDetailsOpen={refreshDetailsOpen}
         hasRefreshDetails={hasRefreshDetails}
-        onSelect={(next) => {
-          setShowSources(false)
-          setShowHistory(false)
-          selectWorkspaceItem(next)
-        }}
+        onSelect={selectFromNavigation}
         onOpenDrawer={() => setSommaireOpen(true)}
         onCreateTheme={openNewThemeForm}
         onCreateStandaloneTopic={() => openNewTopicForm(null)}
@@ -1572,8 +1706,11 @@ export function TopicWorkspace({
         {!loadingWorkspace && displayedThemeDetail && (
           <ThemeView
             theme={displayedThemeDetail}
+            themes={themes}
+            parentTheme={selectedTheme}
             loading={isThemeLoading && !isThemeLoaded}
             updatingMeta={updatingThemeMeta}
+            updatingTopicMeta={updatingTopicMeta}
             isAnyRefreshRunning={isAnyRefreshRunning}
             isBatchRefreshing={isBatchTargetingDisplayedTheme}
             batchLabel={batchLabel}
@@ -1593,16 +1730,34 @@ export function TopicWorkspace({
                 : null
             }
             sectionFeedback={sectionFeedback}
+            archivedBriefing={archivedBriefing}
+            activeSourcesTopicId={activeSourcesTopicId}
+            activeHistoryTopicId={activeHistoryTopicId}
+            copiedTopicPublicUrlId={copiedPublicUrlTopicId}
             onDismissThemeNotice={() => {
               setNoticeMessage(null)
               setErrorEvent(null)
             }}
             onDismissSectionFeedback={() => setSectionFeedback(null)}
+            onClearArchivedBriefing={() => setArchivedBriefing(null)}
+            onActiveSectionChange={handleActiveThemeSectionChange}
             onRenameTheme={handleRenameTheme}
             onTogglePublic={handleToggleThemePublic}
             onDeleteTheme={handleDeleteTheme}
             onAddSubtopic={() => openNewTopicForm(displayedThemeDetail.id)}
-            onOpenSubtopic={handleOpenSubtopic}
+            onOpenSectionSources={handleOpenSectionSources}
+            onOpenSectionHistory={handleOpenSectionHistory}
+            onRenameSectionTopic={handleRenameTopic}
+            onToggleSectionTopicPublic={handleToggleTopicPublic}
+            onChangeSectionTopicTheme={handleChangeTopicTheme}
+            onChangeSectionTopicMaxCards={handleChangeTopicMaxCards}
+            onChangeSectionTopicLanguage={handleChangeTopicLanguage}
+            onSaveSectionTopicEditorialFocus={handleSaveEditorialFocus}
+            onDeleteSectionTopic={handleDeleteTopic}
+            onOpenPublicSlug={onOpenPublicSlug}
+            onCopyTopicPublicUrl={(topic) => {
+              void handleCopyPublicUrl(topic)
+            }}
             onOpenOrganizer={() => setSommaireOpen(true)}
             onRefreshTheme={handleRefreshTheme}
             onCancelBatch={handleCancelBatchRefresh}
@@ -1668,6 +1823,7 @@ export function TopicWorkspace({
                   {/* Clickable whisper-quiet settings summary */}
                   <button
                     type="button"
+                    onMouseDown={(e) => e.stopPropagation()}
                     onClick={() => setTopicConfigOpen((prev) => !prev)}
                     title="Cliquer pour modifier les paramètres du sujet"
                     className="group inline-flex flex-wrap items-center gap-1.5 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
@@ -1709,15 +1865,21 @@ export function TopicWorkspace({
               <div className="relative flex shrink-0 flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    setShowHistory(false)
-                    setShowSources(true)
-                  }}
+                  onClick={() => setActiveDrawer({ kind: 'sources', topicId: topicDetail.id })}
                   className="inline-flex h-8 items-center rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
                   style={{
-                    borderColor: showSources ? 'var(--accent)' : 'var(--border-strong)',
-                    backgroundColor: showSources ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                    color: showSources ? 'var(--accent)' : 'var(--ink-secondary)',
+                    borderColor:
+                      activeSourcesTopicId === topicDetail.id
+                        ? 'var(--accent)'
+                        : 'var(--border-strong)',
+                    backgroundColor:
+                      activeSourcesTopicId === topicDetail.id
+                        ? 'var(--accent-soft)'
+                        : 'var(--bg-surface)',
+                    color:
+                      activeSourcesTopicId === topicDetail.id
+                        ? 'var(--accent)'
+                        : 'var(--ink-secondary)',
                   }}
                 >
                   Sources ({topicDetail.sources.length})
@@ -1725,15 +1887,21 @@ export function TopicWorkspace({
 
                 <button
                   type="button"
-                  onClick={() => {
-                    setShowSources(false)
-                    setShowHistory(true)
-                  }}
+                  onClick={() => setActiveDrawer({ kind: 'history', topicId: topicDetail.id })}
                   className="inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
                   style={{
-                    borderColor: showHistory ? 'var(--accent)' : 'var(--border-strong)',
-                    backgroundColor: showHistory ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                    color: showHistory ? 'var(--accent)' : 'var(--ink-secondary)',
+                    borderColor:
+                      activeHistoryTopicId === topicDetail.id
+                        ? 'var(--accent)'
+                        : 'var(--border-strong)',
+                    backgroundColor:
+                      activeHistoryTopicId === topicDetail.id
+                        ? 'var(--accent-soft)'
+                        : 'var(--bg-surface)',
+                    color:
+                      activeHistoryTopicId === topicDetail.id
+                        ? 'var(--accent)'
+                        : 'var(--ink-secondary)',
                   }}
                 >
                   <HistoryIcon className="h-3.5 w-3.5" />
@@ -1742,6 +1910,7 @@ export function TopicWorkspace({
 
                 <button
                   type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
                   onClick={() => setTopicConfigOpen((prev) => !prev)}
                   aria-expanded={topicConfigOpen}
                   className="inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
@@ -1780,16 +1949,18 @@ export function TopicWorkspace({
                   parentTheme={parentThemeOfTopic}
                   updatingMeta={updatingTopicMeta}
                   isAnyRefreshRunning={isAnyRefreshRunning}
-                  copiedPublicUrl={copiedPublicUrl}
-                  onRename={handleRenameTopic}
-                  onTogglePublic={handleToggleTopicPublic}
-                  onChangeTheme={handleChangeTopicTheme}
-                  onChangeMaxCards={handleChangeTopicMaxCards}
-                  onChangeLanguage={handleChangeTopicLanguage}
-                  onSaveEditorialFocus={handleSaveEditorialFocus}
+                  copiedPublicUrl={copiedPublicUrlTopicId === topicDetail.id}
+                  onRename={(newName) => handleRenameTopic(topicDetail, newName)}
+                  onTogglePublic={() => handleToggleTopicPublic(topicDetail)}
+                  onChangeTheme={(nextThemeId) => handleChangeTopicTheme(topicDetail, nextThemeId)}
+                  onChangeMaxCards={(maxCards) => handleChangeTopicMaxCards(topicDetail, maxCards)}
+                  onChangeLanguage={(lang) => handleChangeTopicLanguage(topicDetail, lang)}
+                  onSaveEditorialFocus={(focus) => handleSaveEditorialFocus(topicDetail, focus)}
                   onOpenPublicSlug={onOpenPublicSlug}
-                  onCopyPublicUrl={handleCopyPublicUrl}
-                  onDelete={handleDeleteTopic}
+                  onCopyPublicUrl={() => {
+                    void handleCopyPublicUrl(topicDetail)
+                  }}
+                  onDelete={() => handleDeleteTopic(topicDetail)}
                 />
               </div>
             </header>
@@ -1849,13 +2020,10 @@ export function TopicWorkspace({
           themes={themes}
           standaloneTopics={standaloneTopics}
           selection={selection}
+          activeThemeSectionId={activeThemeSectionId}
           embedded
           onCloseDrawer={() => setSommaireOpen(false)}
-          onSelect={(next) => {
-            setShowSources(false)
-            setShowHistory(false)
-            selectWorkspaceItem(next)
-          }}
+          onSelect={selectFromNavigation}
           onCreateThemeClick={() => {
             setSommaireOpen(false)
             openNewThemeForm()
@@ -1876,46 +2044,46 @@ export function TopicWorkspace({
 
       {/* Sources Slide-Over Drawer */}
       <SlideOverDrawer
-        open={showSources && topicDetail !== null}
-        onClose={() => setShowSources(false)}
-        title={topicDetail ? `Sources · ${topicDetail.name}` : 'Sources'}
+        open={activeDrawer?.kind === 'sources' && drawerTopic !== null}
+        onClose={() => setActiveDrawer(null)}
+        title={drawerTopic ? `Sources · ${drawerTopic.name}` : 'Sources'}
         subtitle="Flux RSS/Atom, GitHub Releases et recherche assistée"
         side="right"
         widthClass="max-w-lg"
       >
-        {topicDetail && (
+        {drawerTopic && (
           <SourcesPanel
             embedded
-            topicId={topicDetail.id}
-            topicName={topicDetail.name}
-            sources={topicDetail.sources}
-            onSourcesChanged={handleSourcesChanged}
+            topicId={drawerTopic.id}
+            topicName={drawerTopic.name}
+            sources={drawerTopic.sources}
+            onSourcesChanged={() => handleSourcesChanged(drawerTopic.id)}
           />
         )}
       </SlideOverDrawer>
 
       {/* History Slide-Over Drawer */}
       <SlideOverDrawer
-        open={showHistory && topicDetail !== null}
-        onClose={() => setShowHistory(false)}
-        title={topicDetail ? `Historique · ${topicDetail.name}` : 'Historique'}
+        open={activeDrawer?.kind === 'history' && drawerTopic !== null}
+        onClose={() => setActiveDrawer(null)}
+        title={drawerTopic ? `Historique · ${drawerTopic.name}` : 'Historique'}
         subtitle="Consulter les éditions précédentes"
         side="right"
         widthClass="max-w-md"
       >
-        {topicDetail && (
+        {drawerTopic && (
           <HistoryPanel
             embedded
-            topicId={topicDetail.id}
+            topicId={drawerTopic.id}
             refreshKey={historyRefreshKey}
-            selectedBriefingId={activeBriefing?.id ?? null}
+            selectedBriefingId={drawerSelectedBriefingId}
             onSelectBriefing={(edition) => {
-              if (latestBriefing && edition.id === latestBriefing.id) {
+              if (drawerLatestBriefing && edition.id === drawerLatestBriefing.id) {
                 setArchivedBriefing(null)
               } else {
                 setArchivedBriefing(edition)
               }
-              setShowHistory(false)
+              setActiveDrawer(null)
             }}
           />
         )}
@@ -1930,16 +2098,8 @@ export function TopicWorkspace({
         canRefreshAll={!loadingWorkspace && refreshableTopics.length > 0}
         isAnyRefreshRunning={isAnyRefreshRunning}
         colorMode={colorMode}
-        onSelectTheme={(themeId) => {
-          setShowSources(false)
-          setShowHistory(false)
-          selectWorkspaceItem({ kind: 'theme', id: themeId })
-        }}
-        onSelectTopic={(topicId) => {
-          setShowSources(false)
-          setShowHistory(false)
-          selectWorkspaceItem({ kind: 'topic', id: topicId })
-        }}
+        onSelectTheme={(themeId) => selectFromNavigation({ kind: 'theme', id: themeId })}
+        onSelectTopic={(topicId) => selectFromNavigation({ kind: 'topic', id: topicId })}
         onRunAction={handleCommandAction}
       />
     </div>

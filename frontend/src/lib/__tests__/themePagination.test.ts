@@ -144,4 +144,22 @@ describe('themePagination helpers', () => {
     // Empty theme falls back cleanly to overview
     expect(resolveEntryPageKey('private:4', [], 'end', storage)).toBe(OVERVIEW_PAGE_KEY)
   })
+
+  it('resolves explicit page entries directly and falls back cleanly if missing', () => {
+    const storage = createMemoryStorage()
+    const paged = buildThemePageKeys([11, 12, 13])
+
+    saveThemePageKey('private:5', 11, storage)
+
+    expect(resolveEntryPageKey('private:5', paged, { page: 13, nonce: 1 }, storage)).toBe(13)
+    expect(
+      resolveEntryPageKey('private:5', paged, { page: OVERVIEW_PAGE_KEY, nonce: 2 }, storage),
+    ).toBe(OVERVIEW_PAGE_KEY)
+    expect(resolveEntryPageKey('private:5', paged, { page: 999, nonce: 3 }, storage)).toBe(
+      OVERVIEW_PAGE_KEY,
+    )
+    expect(resolveEntryPageKey('private:5', [], { page: 13, nonce: 4 }, storage)).toBe(
+      OVERVIEW_PAGE_KEY,
+    )
+  })
 })

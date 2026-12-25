@@ -10,13 +10,17 @@ import { useThemePagination } from '../lib/useThemePagination'
 import type { AdjacentThemeSummary } from '../lib/workspaceSelection'
 import type {
   BriefingCard,
+  BriefingRead,
   SseErrorEvent,
   SseSourceDoneEvent,
   SseStatusEvent,
   ThemeDetailRead,
+  ThemeRead,
+  TopicDetailRead,
+  TopicLanguage,
 } from '../types/api'
 import { BriefingView } from './BriefingView'
-import { GlobeIcon, PlusIcon, RefreshIcon, SlidersIcon } from './Icons'
+import { GlobeIcon, HistoryIcon, PlusIcon, RefreshIcon, SlidersIcon } from './Icons'
 import { RefreshProgress } from './RefreshProgress'
 import { ThemeConfigPopover } from './ThemeConfigPopover'
 import {
@@ -24,6 +28,7 @@ import {
   ThemePageFooter,
   type ThemePagerSectionSummary,
 } from './ThemeEditorialPager'
+import { TopicConfigPopover } from './TopicConfigPopover'
 
 export interface SectionRefreshFeedback {
   topicId: number
@@ -34,8 +39,11 @@ export interface SectionRefreshFeedback {
 
 interface ThemeViewProps {
   theme: ThemeDetailRead
+  themes: readonly ThemeRead[]
+  parentTheme: ThemeRead | null
   loading: boolean
   updatingMeta: boolean
+  updatingTopicMeta: boolean
   isAnyRefreshRunning: boolean
   isBatchRefreshing: boolean
   batchLabel: string
@@ -47,13 +55,32 @@ interface ThemeViewProps {
   themeNoticeMessage: string | null
   themeErrorEvent: SseErrorEvent | null
   sectionFeedback: SectionRefreshFeedback | null
+  archivedBriefing: BriefingRead | null
+  activeSourcesTopicId: number | null
+  activeHistoryTopicId: number | null
+  copiedTopicPublicUrlId: number | null
   onDismissThemeNotice: () => void
   onDismissSectionFeedback: () => void
+  onClearArchivedBriefing: () => void
+  onActiveSectionChange?: (topicId: number | null) => void
   onRenameTheme: (newName: string) => Promise<void>
   onTogglePublic: (applyToSubtopics: boolean) => Promise<void>
   onDeleteTheme: (deleteSubtopics: boolean) => Promise<void>
   onAddSubtopic: () => void
-  onOpenSubtopic: (topicId: number, options?: { openSources?: boolean }) => void
+  onOpenSectionSources: (topicId: number) => void
+  onOpenSectionHistory: (topicId: number) => void
+  onRenameSectionTopic: (topic: TopicDetailRead, newName: string) => Promise<void>
+  onToggleSectionTopicPublic: (topic: TopicDetailRead) => Promise<void>
+  onChangeSectionTopicTheme: (topic: TopicDetailRead, themeId: number | null) => Promise<void>
+  onChangeSectionTopicMaxCards: (topic: TopicDetailRead, maxCards: 3 | 5) => Promise<void>
+  onChangeSectionTopicLanguage: (topic: TopicDetailRead, lang: TopicLanguage) => Promise<void>
+  onSaveSectionTopicEditorialFocus: (
+    topic: TopicDetailRead,
+    focus: string | null,
+  ) => Promise<void>
+  onDeleteSectionTopic: (topic: TopicDetailRead) => Promise<void>
+  onOpenPublicSlug: (slug: string) => void
+  onCopyTopicPublicUrl: (topic: TopicDetailRead) => void
   onOpenOrganizer?: () => void
   onRefreshTheme: () => void
   onCancelBatch: () => void
@@ -61,7 +88,7 @@ interface ThemeViewProps {
   onCancelSectionStream: () => void
   onOpenPublicThemeSlug?: (slug: string) => void
   onCopyFallback?: (url: string) => void
-  entryPage?: ThemePageEntry
+  entryPage?: ThemePageEntry<number>
   entrySlideDirection?: SlideDirection
   prevTheme?: AdjacentThemeSummary | null
   nextTheme?: AdjacentThemeSummary | null
@@ -80,8 +107,11 @@ function getEditionStampNumber(): string {
 
 export function ThemeView({
   theme,
+  themes,
+  parentTheme,
   loading,
   updatingMeta,
+  updatingTopicMeta,
   isAnyRefreshRunning,
   isBatchRefreshing,
   streamingTopicId,
@@ -89,13 +119,29 @@ export function ThemeView({
   themeNoticeMessage,
   themeErrorEvent,
   sectionFeedback,
+  archivedBriefing,
+  activeSourcesTopicId,
+  activeHistoryTopicId,
+  copiedTopicPublicUrlId,
   onDismissThemeNotice,
   onDismissSectionFeedback,
+  onClearArchivedBriefing,
+  onActiveSectionChange,
   onRenameTheme,
   onTogglePublic,
   onDeleteTheme,
   onAddSubtopic,
-  onOpenSubtopic,
+  onOpenSectionSources,
+  onOpenSectionHistory,
+  onRenameSectionTopic,
+  onToggleSectionTopicPublic,
+  onChangeSectionTopicTheme,
+  onChangeSectionTopicMaxCards,
+  onChangeSectionTopicLanguage,
+  onSaveSectionTopicEditorialFocus,
+  onDeleteSectionTopic,
+  onOpenPublicSlug,
+  onCopyTopicPublicUrl,
   onOpenOrganizer,
   onRefreshTheme,
   onRefreshSection,
@@ -113,6 +159,7 @@ export function ThemeView({
   batchProgress,
 }: ThemeViewProps) {
   const [configOpen, setConfigOpen] = useState(false)
+  const [sectionConfigOpen, setSectionConfigOpen] = useState(false)
   const [copiedPublicUrl, setCopiedPublicUrl] = useState(false)
 
   const allSectionIds = useMemo(
@@ -132,8 +179,13 @@ export function ThemeView({
 
   useEffect(() => {
     setConfigOpen(false)
+    setSectionConfigOpen(false)
     setCopiedPublicUrl(false)
   }, [theme.id])
+
+  useEffect(() => {
+    setSectionConfigOpen(false)
+  }, [pagination.activeKey])
 
   const handleCopyPublicUrl = async () => {
     const fullUrl = `${window.location.origin}/p/theme/${theme.slug}`
@@ -200,6 +252,14 @@ export function ThemeView({
   const isOverviewPage =
     pagination.isPaged && pagination.activeKey === OVERVIEW_PAGE_KEY
 
+  const displayedSectionTopicId = isOverviewPage
+    ? null
+    : (activeSectionEntry?.section.topic.id ?? theme.sections[0]?.topic.id ?? null)
+
+  useEffect(() => {
+    onActiveSectionChange?.(displayedSectionTopicId)
+  }, [displayedSectionTopicId, onActiveSectionChange])
+
   const renderSectionPage = (section: ThemeDetailRead['sections'][number], idx: number) => {
     const { topic, briefing } = section
     const isStreamingThisSection = streamingTopicId === topic.id
@@ -207,11 +267,16 @@ export function ThemeView({
     const isSectionLive = isStreamingThisSection || isBatchTargetSection
     const hasSectionFeedback =
       sectionFeedback !== null && sectionFeedback.topicId === topic.id
+    const isViewingArchived =
+      archivedBriefing !== null && archivedBriefing.topic_id === topic.id
+    const displayedBriefing = isViewingArchived ? archivedBriefing : briefing
+    const isSourcesOpenHere = activeSourcesTopicId === topic.id
+    const isHistoryOpenHere = activeHistoryTopicId === topic.id
 
     return (
       <div>
         {/* Clean Rubric Header */}
-        <header className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <header className="relative mb-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div className="min-w-0 flex-1">
             <div className="mb-1.5 flex flex-wrap items-center gap-2 font-mono text-[10.5px] uppercase tracking-wider">
               {pagination.isPaged && (
@@ -232,18 +297,40 @@ export function ThemeView({
                 Rubrique {String(idx + 1).padStart(2, '0')}
               </span>
               <span style={{ color: 'var(--ink-muted)' }}>·</span>
-              <span style={{ color: 'var(--ink-muted)' }}>
-                {briefing
-                  ? `${briefing.reading_time_min} min · ${formatShortDate(briefing.created_at)}`
-                  : `1–${topic.max_cards} cartes`}
-              </span>
-              {topic.is_public && (
-                <GlobeIcon
-                  className="h-3 w-3 shrink-0"
+              <button
+                type="button"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={() => setSectionConfigOpen((prev) => !prev)}
+                title="Cliquer pour modifier les paramètres de cette rubrique"
+                className="group inline-flex flex-wrap items-center gap-1.5 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
+                style={{ color: 'var(--ink-muted)' }}
+              >
+                {displayedBriefing && (
+                  <>
+                    <span>{formatShortDate(displayedBriefing.created_at)}</span>
+                    <span>·</span>
+                    <span>{displayedBriefing.reading_time_min} min</span>
+                    <span>·</span>
+                  </>
+                )}
+                <span>{topic.max_cards <= 3 ? 'Concis' : 'Standard'}</span>
+                <span>·</span>
+                <span>{(topic.language ?? 'fr').toUpperCase()}</span>
+                <span>·</span>
+                <span>{topic.is_public ? 'Public' : 'Privé'}</span>
+                {topic.editorial_focus && (
+                  <>
+                    <span>·</span>
+                    <span style={{ color: 'var(--accent)' }}>Consigne</span>
+                  </>
+                )}
+                <span
+                  className="ml-1 font-sans text-[11px] font-semibold opacity-0 transition-opacity group-hover:opacity-100"
                   style={{ color: 'var(--accent)' }}
-                  aria-label="Rubrique publique"
-                />
-              )}
+                >
+                  Modifier ▾
+                </span>
+              </button>
             </div>
 
             <h1 className="font-display text-3xl font-extrabold tracking-tight sm:text-4xl">
@@ -251,15 +338,18 @@ export function ThemeView({
             </h1>
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <div className="relative flex shrink-0 flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => onOpenSubtopic(topic.id, { openSources: true })}
+              onClick={() => {
+                setSectionConfigOpen(false)
+                onOpenSectionSources(topic.id)
+              }}
               className="inline-flex h-8 items-center rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
               style={{
-                borderColor: 'var(--border-strong)',
-                backgroundColor: 'var(--bg-surface)',
-                color: 'var(--ink-secondary)',
+                borderColor: isSourcesOpenHere ? 'var(--accent)' : 'var(--border-strong)',
+                backgroundColor: isSourcesOpenHere ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                color: isSourcesOpenHere ? 'var(--accent)' : 'var(--ink-secondary)',
               }}
             >
               Sources ({topic.sources.length})
@@ -267,13 +357,32 @@ export function ThemeView({
 
             <button
               type="button"
-              onClick={() => onOpenSubtopic(topic.id)}
-              title={`Ouvrir les réglages et l’historique de « ${topic.name} »`}
+              onClick={() => {
+                setSectionConfigOpen(false)
+                onOpenSectionHistory(topic.id)
+              }}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
               style={{
-                borderColor: 'var(--border-strong)',
-                backgroundColor: 'var(--bg-surface)',
-                color: 'var(--ink-secondary)',
+                borderColor: isHistoryOpenHere ? 'var(--accent)' : 'var(--border-strong)',
+                backgroundColor: isHistoryOpenHere ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                color: isHistoryOpenHere ? 'var(--accent)' : 'var(--ink-secondary)',
+              }}
+            >
+              <HistoryIcon className="h-3.5 w-3.5" />
+              <span>Historique</span>
+            </button>
+
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => setSectionConfigOpen((prev) => !prev)}
+              aria-expanded={sectionConfigOpen}
+              title={`Configurer « ${topic.name} »`}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] cursor-pointer"
+              style={{
+                borderColor: sectionConfigOpen ? 'var(--accent)' : 'var(--border-strong)',
+                backgroundColor: sectionConfigOpen ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                color: sectionConfigOpen ? 'var(--accent)' : 'var(--ink-secondary)',
               }}
             >
               <SlidersIcon className="h-3.5 w-3.5" />
@@ -311,6 +420,26 @@ export function ThemeView({
                 <span>Actualiser</span>
               </button>
             )}
+
+            <TopicConfigPopover
+              open={sectionConfigOpen}
+              onClose={() => setSectionConfigOpen(false)}
+              topic={topic}
+              themes={themes}
+              parentTheme={parentTheme}
+              updatingMeta={updatingTopicMeta}
+              isAnyRefreshRunning={isAnyRefreshRunning}
+              copiedPublicUrl={copiedTopicPublicUrlId === topic.id}
+              onRename={(newName) => onRenameSectionTopic(topic, newName)}
+              onTogglePublic={() => onToggleSectionTopicPublic(topic)}
+              onChangeTheme={(nextThemeId) => onChangeSectionTopicTheme(topic, nextThemeId)}
+              onChangeMaxCards={(maxCards) => onChangeSectionTopicMaxCards(topic, maxCards)}
+              onChangeLanguage={(lang) => onChangeSectionTopicLanguage(topic, lang)}
+              onSaveEditorialFocus={(focus) => onSaveSectionTopicEditorialFocus(topic, focus)}
+              onOpenPublicSlug={onOpenPublicSlug}
+              onCopyPublicUrl={() => onCopyTopicPublicUrl(topic)}
+              onDelete={() => onDeleteSectionTopic(topic)}
+            />
           </div>
         </header>
 
@@ -327,16 +456,18 @@ export function ThemeView({
 
         <BriefingView
           topicName={topic.name}
-          briefing={briefing}
+          briefing={displayedBriefing}
           streamingCards={isSectionLive ? streamingCards : []}
           isStreaming={isSectionLive}
+          isArchived={isViewingArchived}
+          onReturnToLatest={onClearArchivedBriefing}
         />
 
-        {!briefing && !isSectionLive && (
+        {!displayedBriefing && !isSectionLive && (
           <div className="mt-4 text-center">
             <button
               type="button"
-              onClick={() => onOpenSubtopic(topic.id, { openSources: true })}
+              onClick={() => onOpenSectionSources(topic.id)}
               className="text-xs font-semibold underline underline-offset-4 transition-colors hover:opacity-80 cursor-pointer"
               style={{ color: 'var(--accent)' }}
             >
@@ -422,6 +553,7 @@ export function ThemeView({
 
             <button
               type="button"
+              onMouseDown={(e) => e.stopPropagation()}
               onClick={() => setConfigOpen((prev) => !prev)}
               aria-expanded={configOpen}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors hover:border-[var(--ink-primary)] cursor-pointer"

@@ -17,7 +17,7 @@ import {
 interface UseThemePaginationOptions<K extends string | number> {
   sectionKeys: readonly K[]
   storageScope: string
-  entry?: ThemePageEntry
+  entry?: ThemePageEntry<K>
   initialSlideDirection?: SlideDirection
   disabled?: boolean
   onNavigatePrevBoundary?: () => void
@@ -29,6 +29,24 @@ interface GoToPageOptions {
 }
 
 const INTERACTIVE_SWIPE_BLOCKLIST = 'button, a, input, textarea, select, [data-no-swipe]'
+
+function isExplicitPageEntry<K extends string | number>(
+  entry: ThemePageEntry<K>,
+): entry is { page: ThemePageKey<K>; nonce?: number } {
+  return typeof entry === 'object' && entry !== null
+}
+
+function needsPendingEntry<K extends string | number>(
+  entry: ThemePageEntry<K>,
+  pages: readonly ThemePageKey<K>[],
+): boolean {
+  if (entry === 'saved') return false
+  if (pages.length === 0) return true
+  if (isExplicitPageEntry(entry)) {
+    return !pages.includes(entry.page)
+  }
+  return false
+}
 
 export function useThemePagination<K extends string | number>({
   sectionKeys,
@@ -44,30 +62,48 @@ export function useThemePagination<K extends string | number>({
   const hasBoundaryNav = Boolean(onNavigatePrevBoundary || onNavigateNextBoundary)
   const canNavigate = !disabled && (isPaged || hasBoundaryNav)
 
+  const entryNonce = isExplicitPageEntry(entry) ? entry.nonce : undefined
+
   const [state, setState] = useState<{
     scope: string
     activeKey: ThemePageKey<K>
     slideDirection: SlideDirection
     hasNavigated: boolean
-    pendingEntry: ThemePageEntry | null
+    pendingEntry: ThemePageEntry<K> | null
+    appliedEntryNonce: number | undefined
   }>(() => ({
     scope: storageScope,
     activeKey: resolveEntryPageKey(storageScope, pages, entry),
     slideDirection: initialSlideDirection,
     hasNavigated: entry !== 'saved',
-    pendingEntry: pages.length === 0 && entry !== 'saved' ? entry : null,
+    pendingEntry: needsPendingEntry(entry, pages) ? entry : null,
+    appliedEntryNonce: entryNonce,
   }))
 
-  // Reset to the newly scoped theme's entry page (saved, start, or end).
+  // Reset to the newly scoped theme's entry page (saved, start, end, or explicit page).
   if (state.scope !== storageScope) {
     setState({
       scope: storageScope,
       activeKey: resolveEntryPageKey(storageScope, pages, entry),
       slideDirection: initialSlideDirection,
       hasNavigated: entry !== 'saved',
-      pendingEntry: pages.length === 0 && entry !== 'saved' ? entry : null,
+      pendingEntry: needsPendingEntry(entry, pages) ? entry : null,
+      appliedEntryNonce: entryNonce,
     })
-  } else if (state.pendingEntry !== null && pages.length > 0) {
+  } else if (entryNonce !== undefined && entryNonce !== state.appliedEntryNonce) {
+    setState({
+      scope: storageScope,
+      activeKey: resolveEntryPageKey(storageScope, pages, entry),
+      slideDirection: initialSlideDirection,
+      hasNavigated: true,
+      pendingEntry: needsPendingEntry(entry, pages) ? entry : null,
+      appliedEntryNonce: entryNonce,
+    })
+  } else if (
+    state.pendingEntry !== null &&
+    pages.length > 0 &&
+    (!isExplicitPageEntry(state.pendingEntry) || pages.includes(state.pendingEntry.page))
+  ) {
     setState((prev) => ({
       ...prev,
       activeKey: resolveEntryPageKey(storageScope, pages, prev.pendingEntry ?? 'saved'),
@@ -97,11 +133,11 @@ export function useThemePagination<K extends string | number>({
   onPrevBoundaryRef.current = onNavigatePrevBoundary
   onNextBoundaryRef.current = onNavigateNextBoundary
 
-  // Persist explicit cross-theme entry position (start/end) so returning later stays consistent.
+  // Persist explicit cross-theme / direct entry position so returning later stays consistent.
   useEffect(() => {
-    if (entry === 'saved' || pages.length === 0) return
+    if (entry === 'saved' || pages.length === 0 || state.pendingEntry !== null) return
     saveThemePageKey(storageScope, activeKey)
-  }, [storageScope, entry, activeKey, pages.length])
+  }, [storageScope, entry, activeKey, pages.length, state.pendingEntry])
 
   // Keep the active tab visible inside the horizontal tablist after navigation.
   useEffect(() => {
@@ -125,13 +161,14 @@ export function useThemePagination<K extends string | number>({
     const direction = resolveSlideDirection(currentIdx, targetIdx)
 
     saveThemePageKey(storageScopeRef.current, resolvedTarget)
-    setState({
+    setState((prev) => ({
       scope: storageScopeRef.current,
       activeKey: resolvedTarget,
       slideDirection: direction,
       hasNavigated: true,
       pendingEntry: null,
-    })
+      appliedEntryNonce: prev.appliedEntryNonce,
+    }))
 
     if (options?.scrollToTop) {
       const navEl = tabsRef.current
