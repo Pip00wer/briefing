@@ -13,7 +13,14 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
 from app.models import Briefing, Source, TopicSource
-from app.schemas import BriefingCard, BriefingOutput, SourceRef
+from app.schemas import (
+    BriefingCard,
+    BriefingOutput,
+    BriefingSourcePick,
+    LLMBriefingCard,
+    LLMBriefingOutput,
+    SourceRef,
+)
 from app.services import fetcher, summarizer
 
 
@@ -88,6 +95,27 @@ def _sample_item(
     )
 
 
+def _sample_llm_output_json(
+    source_id: int = 1,
+    *,
+    title: str = "Carte synthétisée",
+    source_title: str = "Article officiel",
+) -> str:
+    output = LLMBriefingOutput(
+        overview="Résumé exécutif de l'édition.",
+        reading_time_min=2,
+        cards=[
+            LLMBriefingCard(
+                title=title,
+                bullets=["Premier point factuel.", "Deuxième impact concret."],
+                deep_dive="Développement affiché au clic sur le bouton +.",
+                sources=[BriefingSourcePick(source_id=source_id, title=source_title)],
+            )
+        ],
+    )
+    return output.model_dump_json()
+
+
 def _sample_output_json(
     url: str = "https://example.com/news/1",
     *,
@@ -138,18 +166,13 @@ def test_summarizer_maps_is_paywall_and_truncates_content() -> None:
     json_block = prompt.split("Sources :\n", 1)[1]
     parsed_sources = json.loads(json_block)
     assert len(parsed_sources) == 1
+    assert parsed_sources[0]["id"] == 1
     assert parsed_sources[0]["is_paywalled"] is True
     assert len(parsed_sources[0]["content"]) <= fetcher.MAX_ITEM_CHARS
 
-    # Even if Gemini mistakenly returns is_paywalled=False, summarizer enforces source flag.
+    # Summarizer deterministically enforces is_paywall from the fetched item via source_id.
     fake_client = _FakeGenAIClient(
-        lambda **_kw: SimpleNamespace(
-            text=_sample_output_json(
-                url=paywalled_item.url,
-                is_paywalled=False,
-                has_paywall=False,
-            )
-        )
+        lambda **_kw: SimpleNamespace(text=_sample_llm_output_json(source_id=1))
     )
 
     import asyncio
@@ -181,16 +204,17 @@ def test_summarizer_skips_gemini_when_no_items() -> None:
     assert fake_client.models.calls == []
 
 
-def test_summarizer_retries_once_on_invalid_json_and_rejects_hallucinated_urls() -> None:
+def test_summarizer_retries_once_on_invalid_json_and_rejects_hallucinated_source_ids() -> None:
     import asyncio
 
     item = _sample_item(url="https://example.com/real")
 
-    def _flaky_handler(*, call_no: int, **_kw: Any) -> Any:
+    def _flaky_handler(*, call_no: int, contents: str, **_kw: Any) -> Any:
         if call_no == 1:
-            # First call hallucinates an unknown URL -> must trigger retry
-            return SimpleNamespace(text=_sample_output_json(url="https://hallucinated.example/404"))
-        return SimpleNamespace(text=_sample_output_json(url=item.url))
+            # First call references an out-of-range source_id -> must trigger retry
+            return SimpleNamespace(text=_sample_llm_output_json(source_id=99))
+        assert "Correction obligatoire" in contents
+        return SimpleNamespace(text=_sample_llm_output_json(source_id=1))
 
     fake_client = _FakeGenAIClient(_flaky_handler)
     result = asyncio.run(summarizer.summarize_items("Tech", [item], client=fake_client))
@@ -413,42 +437,40 @@ def test_sse_refresh_streams_cards_persists_briefing_and_updates_cache(
             items=[paywalled_item],
         )
 
-    fake_gemini_response = BriefingOutput(
-        overview="Deux actualités majeures aujourd'hui.",
-        reading_time_min=2,
-        cards=[
-            BriefingCard(
-                title="Enquête abonnés",
-                bullets=["Signal issu du chapô RSS.", "Détails réservés aux abonnés."],
-                deep_dive="Contenu non contourné, lien officiel conservé.",
-                sources=[
-                    SourceRef(
-                        title="Press Feed",
-                        url=paywalled_item.url,
-                        is_paywalled=False,  # Deliberately wrong; reconciler must flip to True
-                        type="rss",
-                    )
-                ],
-                has_paywall=False,
-            ),
-            BriefingCard(
-                title="FastAPI 0.116.0 améliore les performances",
-                bullets=["Gains de rapidité notables.", "Correctifs de stabilité inclus."],
-                deep_dive="Version recommandée pour la production.",
-                sources=[
-                    SourceRef(
-                        title="FastAPI Releases",
-                        url=release_item.url,
-                        is_paywalled=False,
-                        type="github_release",
-                    )
-                ],
-                has_paywall=False,
-            ),
-        ],
-    ).model_dump_json()
+    def _fake_gemini(*, contents: str, **_kw: Any) -> Any:
+        sent_sources = json.loads(contents.split("Sources :\n", 1)[1])
+        id_by_url = {entry["url"]: entry["id"] for entry in sent_sources}
+        payload = LLMBriefingOutput(
+            overview="Deux actualités majeures aujourd'hui.",
+            reading_time_min=2,
+            cards=[
+                LLMBriefingCard(
+                    title="Enquête abonnés",
+                    bullets=["Signal issu du chapô RSS.", "Détails réservés aux abonnés."],
+                    deep_dive="Contenu non contourné, lien officiel conservé.",
+                    sources=[
+                        BriefingSourcePick(
+                            source_id=id_by_url[paywalled_item.url],
+                            title="Press Feed",
+                        )
+                    ],
+                ),
+                LLMBriefingCard(
+                    title="FastAPI 0.116.0 améliore les performances",
+                    bullets=["Gains de rapidité notables.", "Correctifs de stabilité inclus."],
+                    deep_dive="Version recommandée pour la production.",
+                    sources=[
+                        BriefingSourcePick(
+                            source_id=id_by_url[release_item.url],
+                            title="FastAPI Releases",
+                        )
+                    ],
+                ),
+            ],
+        ).model_dump_json()
+        return SimpleNamespace(text=payload)
 
-    fake_client = _FakeGenAIClient(lambda **_kw: SimpleNamespace(text=fake_gemini_response))
+    fake_client = _FakeGenAIClient(_fake_gemini)
     monkeypatch.setattr(fetcher, "fetch_source", _fake_fetch)
     monkeypatch.setattr(summarizer, "_resolve_api_key", lambda _k: "fake-key-for-test")
     monkeypatch.setattr(summarizer, "_get_client", lambda _k: fake_client)
@@ -610,7 +632,7 @@ def test_summarizer_sets_thinking_budget_default_and_respects_config(
             monkeypatch.setenv("GEMINI_THINKING_BUDGET", thinking_budget_env)
         get_settings.cache_clear()
         fake_client = _FakeGenAIClient(
-            lambda **_kw: SimpleNamespace(text=_sample_output_json(url=item.url))
+            lambda **_kw: SimpleNamespace(text=_sample_llm_output_json(source_id=1))
         )
         asyncio.run(summarizer.summarize_items("Tech", [item], client=fake_client))
         return fake_client.models.calls[0]["config"]
@@ -653,7 +675,7 @@ def test_summarizer_adapts_thinking_config_for_gemini_3_and_retries_on_400(
         get_settings.cache_clear()
 
         fake_35_client = _FakeGenAIClient(
-            lambda **_kw: SimpleNamespace(text=_sample_output_json(url=item.url))
+            lambda **_kw: SimpleNamespace(text=_sample_llm_output_json(source_id=1))
         )
         asyncio.run(summarizer.summarize_items("Tech", [item], client=fake_35_client))
         cfg_35 = fake_35_client.models.calls[0]["config"]
@@ -684,7 +706,7 @@ def test_summarizer_adapts_thinking_config_for_gemini_3_and_retries_on_400(
                     None,
                 )
             assert config.thinking_config is None
-            return SimpleNamespace(text=_sample_output_json(url=item.url))
+            return SimpleNamespace(text=_sample_llm_output_json(source_id=1))
 
         retry_client = _FakeGenAIClient(_reject_thinking_then_succeed)
         result = asyncio.run(summarizer.summarize_items("Tech", [item], client=retry_client))
@@ -732,7 +754,7 @@ def test_summarizer_retries_503_and_uses_fallback_model(
         def _transient_then_ok(*, call_no: int, **_kw: Any) -> Any:
             if call_no == 1:
                 return _err_503()
-            return SimpleNamespace(text=_sample_output_json(url=item.url))
+            return SimpleNamespace(text=_sample_llm_output_json(source_id=1))
 
         transient_client = _FakeGenAIClient(_transient_then_ok)
         ok_res = asyncio.run(summarizer.summarize_items("Tech", [item], client=transient_client))
@@ -761,7 +783,7 @@ def test_summarizer_retries_503_and_uses_fallback_model(
             assert config.thinking_config is not None
             assert config.thinking_config.thinking_level == types.ThinkingLevel.MINIMAL
             assert config.thinking_config.thinking_budget is None
-            return SimpleNamespace(text=_sample_output_json(url=item.url))
+            return SimpleNamespace(text=_sample_llm_output_json(source_id=1))
 
         fallback_client = _FakeGenAIClient(_primary_503_fallback_ok)
         fb_res = asyncio.run(summarizer.summarize_items("Tech", [item], client=fallback_client))
@@ -835,26 +857,104 @@ def test_collect_new_items_normalizes_urls_filters_stale_and_sorts_newest_first(
     assert [item.title for item in fresh] == ["Tout frais", "Moins récent", "Sans date"]
 
 
-def test_reconcile_output_matches_canonical_url_despite_tracking_params() -> None:
+def test_reconcile_llm_output_hydrates_long_urls_and_handles_partial_cards() -> None:
     import asyncio
 
-    item = _sample_item(url="https://example.com/story?id=10")
-    gemini_json = _sample_output_json(url="https://example.com/story?id=10&utm_source=llm")
-    fake_client = _FakeGenAIClient(lambda **_kw: SimpleNamespace(text=gemini_json))
+    # 1. Long opaque Google News base64 URL + press tracking params are hydrated deterministically
+    gnews_url = (
+        "https://news.google.com/rss/articles/"
+        "CBMisAFBVV95cUxQYk9XZm5aQ0xXNVd6c2d3Wk1nY1d2Z2x6S1E5T1Z2c2d3Wk1nY1d2?oc=5"
+    )
+    press_item = _sample_item(
+        url="https://www.lequipe.fr/Football/Actualites/match-123?xtor=RSS-1&at_medium=RSS",
+        title="L'Équipe — Match",
+        is_paywall=True,
+    )
+    gnews_item = _sample_item(url=gnews_url, title="Actu Google News")
 
-    output = asyncio.run(summarizer.summarize_items("Tech", [item], client=fake_client))
+    gemini_json = LLMBriefingOutput(
+        overview="Synthèse Football.",
+        reading_time_min=2,
+        cards=[
+            LLMBriefingCard(
+                title="Choc de Ligue 1",
+                bullets=["Point 1.", "Point 2."],
+                deep_dive="Contexte complet.",
+                sources=[
+                    BriefingSourcePick(source_id=1, title="L'Équipe"),
+                    BriefingSourcePick(source_id=1, title="Doublon ignoré"),
+                    BriefingSourcePick(source_id=2, title="Google News"),
+                ],
+            )
+        ],
+    ).model_dump_json()
+
+    # Also verify optional markdown JSON fences are stripped cleanly
+    fenced_client = _FakeGenAIClient(
+        lambda **_kw: SimpleNamespace(text=f"```json\n{gemini_json}\n```")
+    )
+    output = asyncio.run(
+        summarizer.summarize_items("Football", [press_item, gnews_item], client=fenced_client)
+    )
     assert output is not None
-    assert output.cards[0].sources[0].url == "https://example.com/story?id=10"
+    assert len(fenced_client.models.calls) == 1
+    assert len(output.cards[0].sources) == 2
+    assert output.cards[0].sources[0].url == "https://www.lequipe.fr/Football/Actualites/match-123"
+    assert output.cards[0].sources[0].is_paywalled is True
+    assert output.cards[0].sources[1].url == gnews_url
+    assert output.cards[0].has_paywall is True
 
-    # Also matches www. and trailing-slash variations without retry, preserving publisher URL
-    www_item = _sample_item(url="https://www.example.com/story/")
-    gemini_variant = _sample_output_json(url="https://example.com/story")
-    www_client = _FakeGenAIClient(lambda **_kw: SimpleNamespace(text=gemini_variant))
+    # 2. If one card out of two has an invalid source_id on every attempt, retry once then
+    # drop only the ungrounded card instead of failing the entire briefing.
+    partial_json = LLMBriefingOutput(
+        overview="Édition internationale.",
+        reading_time_min=2,
+        cards=[
+            LLMBriefingCard(
+                title="Carte valide",
+                bullets=["Fait sourcé 1.", "Fait sourcé 2."],
+                deep_dive="Détail sourcé.",
+                sources=[BriefingSourcePick(source_id=2, title="Google News")],
+            ),
+            LLMBriefingCard(
+                title="Carte non sourcée",
+                bullets=["Fait douteux 1.", "Fait douteux 2."],
+                deep_dive="Détail non sourcé.",
+                sources=[BriefingSourcePick(source_id=99, title="Source inconnue")],
+            ),
+        ],
+    ).model_dump_json()
 
-    www_output = asyncio.run(summarizer.summarize_items("Tech", [www_item], client=www_client))
-    assert www_output is not None
-    assert len(www_client.models.calls) == 1
-    assert www_output.cards[0].sources[0].url == "https://www.example.com/story/"
+    partial_client = _FakeGenAIClient(lambda **_kw: SimpleNamespace(text=partial_json))
+    partial_output = asyncio.run(
+        summarizer.summarize_items(
+            "Internationale", [press_item, gnews_item], client=partial_client
+        )
+    )
+    assert partial_output is not None
+    assert len(partial_client.models.calls) == 2
+    assert len(partial_output.cards) == 1
+    assert partial_output.cards[0].title == "Carte valide"
+    assert partial_output.cards[0].sources[0].url == gnews_url
+
+    # 3. If attempt 1 yields a valid partial briefing and attempt 2 returns invalid JSON,
+    # fall back to the valid grounded partial briefing from attempt 1.
+    def _partial_then_broken(*, call_no: int, **_kw: Any) -> Any:
+        if call_no == 1:
+            return SimpleNamespace(text=partial_json)
+        return SimpleNamespace(text="{broken json")
+
+    fallback_partial_client = _FakeGenAIClient(_partial_then_broken)
+    recovered_output = asyncio.run(
+        summarizer.summarize_items(
+            "Internationale",
+            [press_item, gnews_item],
+            client=fallback_partial_client,
+        )
+    )
+    assert recovered_output is not None
+    assert len(recovered_output.cards) == 1
+    assert recovered_output.cards[0].title == "Carte valide"
 
 
 def test_sse_refresh_deduplicates_across_n_editions_and_uncited_items(
@@ -901,9 +1001,7 @@ def test_sse_refresh_deduplicates_across_n_editions_and_uncited_items(
     def _fake_gemini(*, contents: str, **_kw: Any) -> Any:
         nonlocal gemini_calls
         gemini_calls += 1
-        if "cited-2" in contents:
-            return SimpleNamespace(text=_sample_output_json(url="https://example.com/cited-2"))
-        return SimpleNamespace(text=_sample_output_json(url="https://example.com/cited-1"))
+        return SimpleNamespace(text=_sample_llm_output_json(source_id=1))
 
     monkeypatch.setattr(fetcher, "fetch_source", _fake_fetch)
     monkeypatch.setattr(summarizer, "_resolve_api_key", lambda _k: "fake-key")
@@ -1077,7 +1175,7 @@ def test_sse_refresh_seen_urls_records_only_items_sent_to_gemini(
         json_block = contents.split("Sources :\n", 1)[1]
         sent_urls = [entry["url"] for entry in json.loads(json_block)]
         prompts_seen.append(sent_urls)
-        return SimpleNamespace(text=_sample_output_json(url=sent_urls[0]))
+        return SimpleNamespace(text=_sample_llm_output_json(source_id=1))
 
     monkeypatch.setattr(fetcher, "fetch_source", _fake_fetch)
     monkeypatch.setattr(summarizer, "_resolve_api_key", lambda _k: "fake-key")
@@ -1151,7 +1249,7 @@ def test_summarize_items_enforces_max_prompt_items_directly() -> None:
         json_block = contents.split("Sources :\n", 1)[1]
         sent_urls = [entry["url"] for entry in json.loads(json_block)]
         prompts_seen.append(sent_urls)
-        return SimpleNamespace(text=_sample_output_json(url=sent_urls[0]))
+        return SimpleNamespace(text=_sample_llm_output_json(source_id=1))
 
     fake_client = _FakeGenAIClient(_fake_gemini)
     output = asyncio.run(summarizer.summarize_items("Tech", items, client=fake_client))
@@ -1220,9 +1318,7 @@ def test_sse_refresh_persists_and_clears_source_health_errors(
         )
 
     fake_client = _FakeGenAIClient(
-        lambda **_kw: SimpleNamespace(
-            text=_sample_output_json(url="https://ok.example.com/post-1")
-        )
+        lambda **_kw: SimpleNamespace(text=_sample_llm_output_json(source_id=1))
     )
     monkeypatch.setattr(fetcher, "fetch_source", _partial_recover)
     monkeypatch.setattr(summarizer, "_resolve_api_key", lambda _k: "fake-key")
@@ -1303,7 +1399,7 @@ def test_summarizer_retries_429_with_backoff_fallback_and_clean_error(
         def _transient_429_then_ok(*, call_no: int, **_kw: Any) -> Any:
             if call_no == 1:
                 return _err_429()
-            return SimpleNamespace(text=_sample_output_json(url=item.url))
+            return SimpleNamespace(text=_sample_llm_output_json(source_id=1))
 
         transient_client = _FakeGenAIClient(_transient_429_then_ok)
         ok_res = asyncio.run(summarizer.summarize_items("Tech", [item], client=transient_client))
@@ -1335,7 +1431,7 @@ def test_summarizer_retries_429_with_backoff_fallback_and_clean_error(
                 return _err_429()
             if call_no == 2:
                 return _err_429()
-            return SimpleNamespace(text=_sample_output_json(url=item.url))
+            return SimpleNamespace(text=_sample_llm_output_json(source_id=1))
 
         fb_client = _FakeGenAIClient(_primary_429_fallback_recovers)
         fb_res = asyncio.run(summarizer.summarize_items("Tech", [item], client=fb_client))

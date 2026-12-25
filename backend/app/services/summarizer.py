@@ -22,9 +22,11 @@ from app.schemas import (
     MAX_EDITORIAL_FOCUS_LENGTH,
     BriefingCard,
     BriefingOutput,
+    LLMBriefingOutput,
     SourceRef,
     TopicLanguage,
     build_briefing_output_model,
+    build_llm_briefing_output_model,
 )
 from app.services.fetcher import MAX_ITEM_CHARS, FetchedItem, FetchResult, truncate_text
 from app.utils import normalize_article_url
@@ -140,11 +142,11 @@ seule carte au lieu de lister un article par carte (1 à {max_cards} cartes maxi
    - `title` : titre factuel et concis (style presse).
    - `bullets` : 2 à 3 puces courtes et informatives pour une lecture rapide.
    - `deep_dive` : développement concis affiché uniquement au clic sur « + ».
-   - `sources` : liste des sources effectivement utilisées avec leur `url` officielle \
-exacte, leur `title`, leur `type` et leur booléen `is_paywalled`.
-   - `has_paywall` : `true` si au moins une source de la carte a `is_paywalled: true`.
-3. Fidélité factuelle absolue : ne jamais inventer de lien, de chiffre ni de fait \
-absent des extraits fournis. Conserve toujours les URLs officielles telles quelles.
+   - `sources` : liste des sources effectivement utilisées, chacune identifiée par son \
+`source_id` (l'entier `id` exact de l'extrait dans la liste `Sources`) et son `title` \
+(nom court du média ou titre de l'article). Ne cite jamais un `source_id` absent de la liste.
+3. Fidélité factuelle absolue : ne jamais inventer de source, de chiffre ni de fait \
+absent des extraits fournis. Chaque carte doit référencer au moins un `source_id` fourni.
 4. Changelogs GitHub (`type: "github_release"`) : traduis les notes techniques en \
 résumés humains centrés sur l'impact concret (nouveautés, correctifs majeurs, \
 breaking changes).
@@ -166,11 +168,11 @@ instead of listing one article per card (1 to {max_cards} cards maximum).{focus_
    - `title`: crisp, factual newspaper-style headline.
    - `bullets`: 2 to 3 short, informative bullet points for rapid scanning.
    - `deep_dive`: concise deeper context shown only when clicking "+".
-   - `sources`: list of sources actually used with their exact official `url`, `title`, \
-`type`, and `is_paywalled` boolean.
-   - `has_paywall`: `true` if at least one source on the card has `is_paywalled: true`.
-3. Strict factual fidelity: never invent a URL, figure, or fact absent from the provided \
-excerpts. Always preserve official URLs verbatim.
+   - `sources`: list of sources actually used, each identified by its exact `source_id` \
+(the integer `id` of the excerpt in the `Sources` list) and `title` (short outlet name or \
+article title). Never cite a `source_id` outside the provided list.
+3. Strict factual fidelity: never invent a source, figure, or fact absent from the provided \
+excerpts. Every card must reference at least one provided `source_id`.
 4. GitHub releases (`type: "github_release"`): translate technical changelogs into human \
 summaries focused on concrete user impact (new features, major fixes, breaking changes).
 5. Respect paywalls (`is_paywalled: true`, 🔒 badge): treat the RSS title and snippet strictly \
@@ -755,6 +757,7 @@ def build_user_prompt(
     resolved_lang = _normalize_language(language)
     payload = [
         {
+            "id": idx,
             "title": item.title,
             "url": item.url.strip(),
             "type": item.source_type,
@@ -762,7 +765,7 @@ def build_user_prompt(
             "published_at": item.published_at.isoformat() if item.published_at else None,
             "content": truncate_text(item.content, MAX_ITEM_CHARS),
         }
-        for item in items
+        for idx, item in enumerate(items, start=1)
     ]
     previous_block = _format_previous_headlines_block(
         previous_headlines, language=resolved_lang
@@ -774,13 +777,15 @@ def build_user_prompt(
         intro = (
             f"Briefing topic: {topic_name}\n"
             f"Number of excerpts provided: {len(payload)}\n"
-            "Produce a structured briefing in English strictly matching the requested schema.\n\n"
+            "Produce a structured briefing in English strictly matching the requested schema. "
+            f"Reference only integer source_id values between 1 and {len(payload)}.\n\n"
         )
     else:
         intro = (
             f"Sujet de veille : {topic_name}\n"
             f"Nombre d'extraits fournis : {len(payload)}\n"
-            "Produis un briefing structuré respectant strictement le schéma demandé.\n\n"
+            "Produis un briefing structuré respectant strictement le schéma demandé. "
+            f"Référence uniquement des entiers source_id compris entre 1 et {len(payload)}.\n\n"
         )
     return (
         f"{intro}"
@@ -790,41 +795,37 @@ def build_user_prompt(
     )
 
 
-def _reconcile_output(output: BriefingOutput, items: Sequence[FetchedItem]) -> BriefingOutput:
-    """Enforce exact URLs, source types, and FetchedItem.is_paywall -> SourceRef.is_paywalled."""
-    by_url: dict[str, FetchedItem] = {}
-    for item in items:
-        raw = item.url.strip()
-        if not raw:
-            continue
-        by_url.setdefault(raw, item)
-        clean = normalize_article_url(raw, canonical=False)
-        if clean:
-            by_url.setdefault(clean, item)
-        canonical = normalize_article_url(raw)
-        if canonical:
-            by_url.setdefault(canonical, item)
-
+def _reconcile_llm_output(
+    output: LLMBriefingOutput,
+    items: Sequence[FetchedItem],
+    *,
+    allow_partial_drop: bool = False,
+) -> tuple[BriefingOutput, int]:
+    """Hydrate LLM source_id picks into verified BriefingOutput with exact URLs and flags."""
+    by_id: dict[int, FetchedItem] = {
+        idx: item for idx, item in enumerate(items, start=1) if item.url.strip()
+    }
     reconciled_cards: list[BriefingCard] = []
+    dropped_cards = 0
 
     for card in output.cards:
         reconciled_sources: list[SourceRef] = []
         seen_urls: set[str] = set()
 
-        for src in card.sources:
-            raw_url = src.url.strip()
-            canonical_src_url = normalize_article_url(raw_url)
-            matched = by_url.get(raw_url) or by_url.get(canonical_src_url)
+        for pick in card.sources:
+            matched = by_id.get(pick.source_id)
             if matched is None:
                 continue
             matched_key = normalize_article_url(matched.url) or matched.url.strip()
             if matched_key in seen_urls:
                 continue
             seen_urls.add(matched_key)
-            matched_url = normalize_article_url(matched.url, canonical=False) or matched.url.strip()
+            matched_url = (
+                normalize_article_url(matched.url, canonical=False) or matched.url.strip()
+            )
             reconciled_sources.append(
                 SourceRef(
-                    title=src.title.strip() or matched.title,
+                    title=(pick.title.strip() or matched.title.strip() or matched_url)[:300],
                     url=matched_url,
                     is_paywalled=bool(matched.is_paywall),
                     type=matched.source_type,
@@ -832,8 +833,11 @@ def _reconcile_output(output: BriefingOutput, items: Sequence[FetchedItem]) -> B
             )
 
         if not reconciled_sources:
+            if allow_partial_drop:
+                dropped_cards += 1
+                continue
             raise ValueError(
-                "Une carte retournée ne référence aucune URL présente dans les sources fournies."
+                "Une carte retournée ne référence aucune source valide parmi les extraits fournis."
             )
 
         reconciled_cards.append(
@@ -846,10 +850,18 @@ def _reconcile_output(output: BriefingOutput, items: Sequence[FetchedItem]) -> B
             )
         )
 
-    return BriefingOutput(
-        overview=output.overview.strip(),
-        reading_time_min=output.reading_time_min,
-        cards=reconciled_cards,
+    if not reconciled_cards:
+        raise ValueError(
+            "Aucune carte retournée ne référence une source valide parmi les extraits fournis."
+        )
+
+    return (
+        BriefingOutput(
+            overview=output.overview.strip(),
+            reading_time_min=output.reading_time_min,
+            cards=reconciled_cards,
+        ),
+        dropped_cards,
     )
 
 
@@ -857,7 +869,12 @@ def _extract_response_text(response: Any) -> str:
     text = getattr(response, "text", None)
     if not isinstance(text, str) or not text.strip():
         raise ValueError("Réponse vide reçue du modèle.")
-    return text
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            cleaned = "\n".join(lines[1:-1]).strip()
+    return cleaned
 
 
 # ---------------------------------------------------------------------------
@@ -916,6 +933,7 @@ async def summarize_items(
     thinking_config = build_thinking_config(resolved_model, settings.gemini_thinking_budget)
     resolved_max_cards = resolve_max_cards(max_cards)
     resolved_lang = _normalize_language(language)
+    llm_output_model = build_llm_briefing_output_model(resolved_max_cards)
     output_model = build_briefing_output_model(resolved_max_cards)
     config = types.GenerateContentConfig(
         system_instruction=build_system_instruction(
@@ -924,7 +942,7 @@ async def summarize_items(
             editorial_focus=editorial_focus,
         ),
         response_mime_type="application/json",
-        response_schema=output_model,
+        response_schema=llm_output_model,
         temperature=0.2,
         thinking_config=thinking_config,
     )
@@ -938,12 +956,32 @@ async def summarize_items(
 
     attempts = max(1, 1 + max(0, max_retries))
     last_validation_error: str | None = None
+    best_partial_output: BriefingOutput | None = None
 
     for attempt in range(attempts):
+        attempt_prompt = prompt
+        if attempt > 0 and last_validation_error:
+            if resolved_lang == "en":
+                attempt_prompt = (
+                    f"{prompt}\n\n"
+                    f"Required fix: the previous output failed validation "
+                    f"({last_validation_error[:200]}). "
+                    f"Every card must reference only integer source_id values between 1 and "
+                    f"{len(effective_items)}."
+                )
+            else:
+                attempt_prompt = (
+                    f"{prompt}\n\n"
+                    f"Correction obligatoire : la tentative précédente était invalide "
+                    f"({last_validation_error[:200]}). "
+                    f"Chaque carte doit référencer uniquement des entiers source_id compris "
+                    f"entre 1 et {len(effective_items)}."
+                )
+
         response = await generate_content_safe(
             active_client,
             model=resolved_model,
-            contents=prompt,
+            contents=attempt_prompt,
             config=config,
             api_key=resolved_key,
             fallback_model=resolved_fallback,
@@ -953,12 +991,33 @@ async def summarize_items(
 
         try:
             raw_json = _extract_response_text(response)
-            parsed = output_model.model_validate_json(raw_json)
-            return _reconcile_output(parsed, effective_items)
+            parsed = llm_output_model.model_validate_json(raw_json)
+            reconciled, dropped_cards = _reconcile_llm_output(
+                parsed,
+                effective_items,
+                allow_partial_drop=True,
+            )
+            output_model.model_validate(reconciled.model_dump())
+            if dropped_cards == 0:
+                return reconciled
+            if best_partial_output is None or len(reconciled.cards) > len(
+                best_partial_output.cards
+            ):
+                best_partial_output = reconciled
+            if attempt + 1 < attempts:
+                last_validation_error = (
+                    "Une carte retournée ne référence aucune source valide parmi les "
+                    "extraits fournis."
+                )
+                continue
+            return best_partial_output
         except (ValidationError, ValueError) as exc:
             last_validation_error = _sanitize_error_message(str(exc), resolved_key)
             if attempt + 1 < attempts:
                 continue
+
+    if best_partial_output is not None:
+        return best_partial_output
 
     raise SummarizerOutputError(
         "La synthèse retournée par Gemini ne respecte pas le format attendu."

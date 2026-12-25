@@ -41,6 +41,18 @@ _TRACKING_QUERY_PARAMS = frozenset(
         "guce_referrer_sig",
         "ref_src",
         "ref_url",
+        "xtor",
+        "at_medium",
+        "at_campaign",
+        "at_creation",
+        "at_variant",
+        "at_format",
+        "at_term",
+        "ns_mchannel",
+        "ns_source",
+        "ns_campaign",
+        "ns_linkname",
+        "ns_fee",
     }
 )
 
