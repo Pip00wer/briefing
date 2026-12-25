@@ -17,8 +17,12 @@ from app.models import Briefing, Source, Theme, Topic, TopicSource
 from app.schemas import (
     BriefingCard,
     BriefingOutput,
+    BriefingSourcePick,
+    LLMBriefingCard,
+    LLMBriefingOutput,
     SourceRef,
     build_briefing_output_model,
+    build_llm_briefing_output_model,
 )
 from app.services import fetcher, summarizer
 
@@ -730,11 +734,20 @@ def _item(url: str) -> fetcher.FetchedItem:
     )
 
 
-def _output_json(urls: list[str]) -> str:
-    return BriefingOutput(
+def _llm_card(title: str, source_id: int = 1) -> LLMBriefingCard:
+    return LLMBriefingCard(
+        title=title,
+        bullets=["Point factuel 1.", "Point factuel 2."],
+        deep_dive="Développement détaillé.",
+        sources=[BriefingSourcePick(source_id=source_id, title="Source officielle")],
+    )
+
+
+def _output_json(count: int) -> str:
+    return LLMBriefingOutput(
         overview="Résumé.",
         reading_time_min=2,
-        cards=[_card(f"Carte {idx}", url=url) for idx, url in enumerate(urls)],
+        cards=[_llm_card(f"Carte {idx}", source_id=idx + 1) for idx in range(count)],
     ).model_dump_json()
 
 
@@ -742,7 +755,7 @@ def test_summarizer_enforces_max_cards_in_schema_prompt_and_validation() -> None
     urls = [f"https://example.com/news/{idx}" for idx in range(4)]
     items = [_item(url) for url in urls]
 
-    ok_client = _FakeClient([_output_json(urls[:3])])
+    ok_client = _FakeClient([_output_json(3)])
     result = asyncio.run(
         summarizer.summarize_items("Nationale", items, client=ok_client, max_cards=3)
     )
@@ -750,22 +763,22 @@ def test_summarizer_enforces_max_cards_in_schema_prompt_and_validation() -> None
     assert type(result) is BriefingOutput
     assert len(result.cards) == 3
     config = ok_client.models.calls[0]["config"]
-    assert config.response_schema is build_briefing_output_model(3)
+    assert config.response_schema is build_llm_briefing_output_model(3)
     assert "1 à 3 cartes maximum" in config.system_instruction
     assert "Mode concis" in config.system_instruction
 
-    too_many_client = _FakeClient([_output_json(urls)])
+    too_many_client = _FakeClient([_output_json(4)])
     with pytest.raises(summarizer.SummarizerOutputError):
         asyncio.run(
             summarizer.summarize_items("Nationale", items, client=too_many_client, max_cards=3)
         )
     assert len(too_many_client.models.calls) == 2  # one bounded retry
 
-    default_client = _FakeClient([_output_json(urls)])
+    default_client = _FakeClient([_output_json(4)])
     default_result = asyncio.run(summarizer.summarize_items("Tech", items, client=default_client))
     assert default_result is not None and len(default_result.cards) == 4
     default_config = default_client.models.calls[0]["config"]
-    assert default_config.response_schema is BriefingOutput
+    assert default_config.response_schema is LLMBriefingOutput
     assert default_config.system_instruction == summarizer.SYSTEM_INSTRUCTION
     assert "1 à 5 cartes maximum" in summarizer.SYSTEM_INSTRUCTION
     assert "Mode concis" not in summarizer.SYSTEM_INSTRUCTION

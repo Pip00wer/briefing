@@ -13,7 +13,7 @@ from sqlmodel import Session, select
 
 from app.config import get_settings
 from app.models import AIUsageLog
-from app.schemas import BriefingCard, BriefingOutput, SourceRef
+from app.schemas import BriefingSourcePick, LLMBriefingCard, LLMBriefingOutput
 from app.services import ai_models, fetcher, summarizer
 
 
@@ -290,23 +290,15 @@ def test_refresh_and_discover_use_selected_models_and_record_usage(
     monkeypatch.setattr(summarizer, "TRANSIENT_RETRY_DELAYS", (0.0,))
     monkeypatch.setattr(summarizer, "RATE_LIMIT_RETRY_DELAYS", (0.0,))
 
-    output_json = BriefingOutput(
+    output_json = LLMBriefingOutput(
         overview="Résumé du jour.",
         reading_time_min=1,
         cards=[
-            BriefingCard(
+            LLMBriefingCard(
                 title="Nouvelle sortie",
                 bullets=["Point 1", "Point 2"],
                 deep_dive="Détail complet.",
-                sources=[
-                    SourceRef(
-                        title="Article",
-                        url="https://example.com/post-1",
-                        is_paywalled=False,
-                        type="rss",
-                    )
-                ],
-                has_paywall=False,
+                sources=[BriefingSourcePick(source_id=1, title="Article")],
             )
         ],
     ).model_dump_json()
